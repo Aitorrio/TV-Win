@@ -54,6 +54,8 @@ def is_newer(remote: str, local: str = __version__) -> bool:
 
 
 def _http_json(url: str) -> dict:
+    from .sslutil import urlopen
+
     request = urllib.request.Request(
         url,
         headers={
@@ -61,7 +63,7 @@ def _http_json(url: str) -> dict:
             "Accept": "application/vnd.github+json",
         },
     )
-    with urllib.request.urlopen(request, timeout=15) as response:
+    with urlopen(request, timeout=15, allow_insecure_fallback=True) as response:
         return json.loads(response.read().decode("utf-8"))
 
 
@@ -119,8 +121,12 @@ def check_latest(channel: str = "stable") -> UpdateInfo | None:
 
 
 def _download(url: str, dest: Path) -> None:
+    from .sslutil import urlopen
+
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(request, timeout=120) as response, dest.open("wb") as out:
+    with urlopen(request, timeout=120, allow_insecure_fallback=True) as response, dest.open(
+        "wb"
+    ) as out:
         shutil.copyfileobj(response, out)
 
 

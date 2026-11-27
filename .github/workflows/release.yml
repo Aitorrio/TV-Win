@@ -74,6 +74,8 @@ jobs:
             --hidden-import streamlink.plugins.atresplayer `
             --hidden-import PIL `
             --hidden-import PIL._tkinter_finder `
+            --hidden-import truststore `
+            --collect-all truststore `
             main.py
           New-Item -ItemType Directory -Force -Path "dist/TV-Win/player" | Out-Null
           Copy-Item "player/mpv.exe" "dist/TV-Win/player/mpv.exe" -Force
@@ -130,6 +132,7 @@ jobs:
 
             Portable para Windows x64. Extrae y ejecuta `TV-Win.exe`.
 
+            - TLS con certificados de Windows (antivirus / proxy)
             - Atresplayer: Streamlink + ffmpeg → mpv (sin ventana CMD)
             - Favoritos, zapping, pantalla completa, logos y bandeja
             - Actualización desde la propia app (Estable / Beta)

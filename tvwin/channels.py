@@ -12,7 +12,7 @@ from pathlib import Path
 # Descubierto en TDTSpain.apk: versionvN.json + canalesvN.json
 VERSION_URL = "https://www.tdtspain.com/canales/versionv1.json"
 CHANNELS_URL = "https://www.tdtspain.com/canales/canalesv1.json"
-USER_AGENT = "TV-Win/1.2 (personal; compatible; +https://github.com/Aitorrio/TV-Win)"
+USER_AGENT = "TV-Win/1.3 (personal; compatible; +https://github.com/Aitorrio/TV-Win)"
 CACHE_TTL_SECONDS = 6 * 60 * 60
 
 # Grupos preferentes (orden de la app Android: Nacionales primero).
@@ -116,6 +116,8 @@ def _cache_dir() -> Path:
 
 
 def _http_get(url: str) -> bytes:
+    from .sslutil import is_ssl_verify_error, urlopen
+
     request = urllib.request.Request(
         url,
         headers={
@@ -123,8 +125,17 @@ def _http_get(url: str) -> bytes:
             "Accept": "application/json,text/plain,*/*",
         },
     )
-    with urllib.request.urlopen(request, timeout=30) as response:
-        return response.read()
+    try:
+        with urlopen(request, timeout=30, allow_insecure_fallback=True) as response:
+            return response.read()
+    except urllib.error.URLError as exc:
+        if is_ssl_verify_error(exc):
+            raise RuntimeError(
+                "Error SSL al contactar TDT Spain. Suele ser un antivirus o proxy "
+                "que inspecciona HTTPS. Prueba a confiar el certificado del antivirus "
+                "en Windows o desactivar temporalmente la inspección SSL."
+            ) from exc
+        raise
 
 
 def _read_json_cache(path: Path) -> dict | None:
@@ -150,7 +161,7 @@ def fetch_catalog(force_refresh: bool = False) -> dict:
         raw = _http_get(CHANNELS_URL)
         cache.write_bytes(raw)
         return json.loads(raw.decode("utf-8"))
-    except urllib.error.URLError as exc:
+    except (urllib.error.URLError, RuntimeError) as exc:
         if cache.exists():
             return json.loads(cache.read_text(encoding="utf-8"))
         raise RuntimeError(f"No se pudo descargar la lista de TDT Spain: {exc}") from exc

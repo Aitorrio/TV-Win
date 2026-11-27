@@ -48,8 +48,10 @@ def _http_json(url: str, *, data: bytes | None = None, form: bool = False) -> di
         headers=headers,
         method="POST" if data is not None else "GET",
     )
+    from .sslutil import urlopen
+
     try:
-        with urllib.request.urlopen(request, timeout=30) as response:
+        with urlopen(request, timeout=30, allow_insecure_fallback=True) as response:
             return json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         detail = exc.read()[:200].decode("utf-8", "replace")

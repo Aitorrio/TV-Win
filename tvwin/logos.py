@@ -12,7 +12,7 @@ from PIL import Image, ImageTk
 
 from .paths import data_dir
 
-USER_AGENT = "TV-Win/1.2 (+https://github.com/Aitorrio/TV-Win)"
+USER_AGENT = "TV-Win/1.3 (+https://github.com/Aitorrio/TV-Win)"
 LOGO_SIZE = 28
 
 
@@ -29,11 +29,13 @@ def _cache_file(url: str) -> Path:
 
 def _download(url: str, dest: Path) -> bool:
     try:
+        from .sslutil import urlopen
+
         request = urllib.request.Request(
             url,
             headers={"User-Agent": USER_AGENT, "Accept": "image/*,*/*"},
         )
-        with urllib.request.urlopen(request, timeout=12) as response:
+        with urlopen(request, timeout=12, allow_insecure_fallback=True) as response:
             raw = response.read()
         if not raw:
             return False

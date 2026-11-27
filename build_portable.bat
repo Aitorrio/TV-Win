@@ -23,6 +23,8 @@ python -m PyInstaller ^
   --hidden-import streamlink.plugins.atresplayer ^
   --hidden-import PIL ^
   --hidden-import PIL._tkinter_finder ^
+  --hidden-import truststore ^
+  --collect-all truststore ^
   main.py
 if errorlevel 1 exit /b 1
 

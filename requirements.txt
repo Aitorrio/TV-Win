@@ -1,3 +1,4 @@
 streamlink>=8.0.0
 pillow>=10.0.0
 pystray>=0.19.5
+truststore>=0.10.0

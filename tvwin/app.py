@@ -841,6 +841,9 @@ class TVWinApp(tk.Tk):
 
 
 def main() -> None:
+    from .sslutil import configure_system_trust
+
+    configure_system_trust()
     try:
         import os
 
