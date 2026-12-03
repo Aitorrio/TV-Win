@@ -83,6 +83,15 @@ jobs:
           Copy-Item "player/ffmpeg.exe" "dist/TV-Win/player/ffmpeg.exe" -Force
           if (Test-Path "dist/TV-Win/player/vlc") { Remove-Item "dist/TV-Win/player/vlc" -Recurse -Force }
           Copy-Item -Recurse -Force "player/vlc" "dist/TV-Win/player/vlc"
+          # Evitar libvlc.dll huérfano en _internal (PyInstaller --collect-all vlc):
+          # python-vlc lo encontraría sin la carpeta plugins y fallaría al iniciar.
+          foreach ($orphan in @(
+            "dist/TV-Win/_internal/libvlc.dll",
+            "dist/TV-Win/_internal/libvlccore.dll",
+            "dist/TV-Win/_internal/axvlc.dll"
+          )) {
+            if (Test-Path $orphan) { Remove-Item $orphan -Force }
+          }
           New-Item -ItemType Directory -Force -Path "dist/TV-Win/assets" | Out-Null
           Copy-Item -Recurse -Force "assets/*" "dist/TV-Win/assets/"
           Set-Content -Path "dist/TV-Win/version.txt" -Value "${{ steps.meta.outputs.version }}" -Encoding utf8
@@ -104,9 +113,10 @@ jobs:
           Autor: Aitor Riolobos (EA4HBL)
           https://github.com/Aitorrio/TV-Win
 
-          1. Extrae esta carpeta
-          2. Ejecuta TV-Win.exe
-          3. Elige un canal (doble clic o Ver canal)
+          1. Extrae esta carpeta completa (incluye player\vlc)
+          2. Si Windows bloquea el ZIP: Propiedades → Desbloquear
+          3. Ejecuta TV-Win.exe
+          4. Elige un canal (doble clic o Ver canal)
 
           Controles: Enter ver · Esc parar · F favorito · F11 pantalla · PgUp/PgDn zap
           Ajustes: modo proyección multi-monitor

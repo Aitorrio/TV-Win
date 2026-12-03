@@ -169,10 +169,20 @@ class StreamPlayer:
 
         try:
             self._engine = VlcEngine()
+        except FileNotFoundError as exc:
+            raise PlayerError(str(exc)) from exc
         except Exception as exc:  # noqa: BLE001
+            from .vlc_runtime import vlc_dir
+
+            found = vlc_dir()
+            where = str(found) if found else "(no encontrado)"
             raise PlayerError(
-                "Falta el motor de vídeo de TV-Win (libVLC).\n"
-                "Ejecuta scripts\\fetch_vlc.ps1 o descarga la release oficial."
+                "No se pudo iniciar libVLC.\n"
+                f"Runtime: {where}\n"
+                f"Detalle: {exc}\n\n"
+                "Si acabas de descargar el ZIP: clic derecho → Propiedades → "
+                "Desbloquear, o extrae de nuevo todo el contenido "
+                "(debe existir player\\vlc\\libvlc.dll)."
             ) from exc
 
     @property
