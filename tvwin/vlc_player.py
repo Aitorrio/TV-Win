@@ -24,9 +24,10 @@ class VlcEngine:
             "--intf",
             "dummy",
             "--no-video-title-show",
-            "--network-caching=1500",
-            "--live-caching=1500",
+            "--network-caching=2500",
+            "--live-caching=2500",
             "--file-caching=1000",
+            "--http-reconnect",
             "--avcodec-hw=any",
             "--quiet",
         )
@@ -39,8 +40,17 @@ class VlcEngine:
     def raw_player(self) -> Any:
         return self._player
 
+    @property
+    def State(self) -> Any:
+        return self._vlc.State
+
+    def get_state(self) -> Any:
+        try:
+            return self._player.get_state()
+        except Exception:  # noqa: BLE001
+            return None
+
     def set_hwnd(self, hwnd: int) -> None:
-        # Windows: set_hwnd; otras plataformas set_xwindow / set_nsobject
         set_hwnd = getattr(self._player, "set_hwnd", None)
         if callable(set_hwnd):
             set_hwnd(hwnd)
@@ -61,6 +71,9 @@ class VlcEngine:
         opts: list[str] = [
             f":http-user-agent={user_agent}",
             ":no-video-title-show",
+            ":http-reconnect",
+            ":network-caching=2500",
+            ":live-caching=2500",
         ]
         if referer:
             opts.append(f":http-referrer={referer}")

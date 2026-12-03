@@ -26,7 +26,7 @@ La app puede comprobar y aplicar actualizaciones sola (Ajustes → canal Estable
 | Tipo | Ejemplos | Cómo |
 |------|----------|------|
 | HLS directo | La 1, La 2, TRECE | libVLC |
-| Atresmedia | Antena 3, laSexta, Neox… | Streamlink + ffmpeg (mux DASH) → libVLC |
+| Atresmedia | Antena 3, laSexta, Neox… | Streamlink → DASH en libVLC (reconexión automática) |
 | Mediaset | Cuatro, Telecinco, FDF… | stream10 / DAI desktop → HLS SSAI (anuncios de la cadena) |
 
 Algunos canales pueden exigir IP en España (GEO).

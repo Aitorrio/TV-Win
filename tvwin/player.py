@@ -7,6 +7,7 @@ import shutil
 import socket
 import subprocess
 import threading
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -129,6 +130,10 @@ class _TsRelay:
                 total -= len(dropped)
             self._cond.notify_all()
 
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
     def close(self) -> None:
         with self._cond:
             self._closed = True
@@ -166,6 +171,11 @@ class StreamPlayer:
         self._relay_thread: threading.Thread | None = None
         self._stream_fd: Any | None = None
         self._ui_lock = threading.Lock()
+        self._watch_stop = threading.Event()
+        self._watch_stop.set()
+        self._watch_thread: threading.Thread | None = None
+        self._reconnect_lock = threading.Lock()
+        self._want_live = False
 
         try:
             self._engine = VlcEngine()
@@ -279,6 +289,8 @@ class StreamPlayer:
         return self._on_ui(lambda: self._layout_window_sync(channel_name))
 
     def stop(self) -> None:
+        self._want_live = False
+        self._watch_stop.set()
         self._relay_stop.set()
         fd = self._stream_fd
         self._stream_fd = None
@@ -325,12 +337,22 @@ class StreamPlayer:
         self._play_url(channel, media_url, referer=channel.referer)
 
     def _feed_relay(self, fd: Any, first: bytes, relay: _TsRelay) -> None:
+        empty = 0
         try:
             relay.push(first)
             while not self._relay_stop.is_set():
-                chunk = fd.read(64 * 1024)
-                if not chunk:
+                try:
+                    chunk = fd.read(64 * 1024)
+                except Exception:  # noqa: BLE001
                     break
+                if not chunk:
+                    empty += 1
+                    # Live: unos vacíos pueden ser jitter; no cortar al primero
+                    if empty >= 8:
+                        break
+                    self._relay_stop.wait(0.25)
+                    continue
+                empty = 0
                 relay.push(chunk)
         finally:
             try:
@@ -339,20 +361,13 @@ class StreamPlayer:
                 pass
             relay.close()
 
-    def _play_streamlink_piped(self, channel: Channel) -> None:
+    def _streamlink_session(self, channel: Channel, *, with_ffmpeg: bool) -> Any:
         try:
             from streamlink import Streamlink
         except ImportError as exc:
             raise PlayerError(
                 "Falta el paquete streamlink.\npython -m pip install streamlink"
             ) from exc
-
-        ffmpeg = self._ffmpeg()
-        if ffmpeg is None:
-            raise PlayerError(
-                "Atresplayer necesita ffmpeg embebido para unir vídeo y audio.\n"
-                "Descarga la release latest-stable o ejecuta scripts\\fetch_ffmpeg.ps1."
-            )
 
         session = Streamlink()
         session.set_option(
@@ -362,19 +377,81 @@ class StreamPlayer:
                 "Referer": channel.referer or "https://www.atresplayer.com/",
             },
         )
-        session.set_option("ffmpeg-ffmpeg", str(ffmpeg))
-        session.set_option("ffmpeg-fout", "mpegts")
-        session.set_option("ffmpeg-no-validation", True)
+        if with_ffmpeg:
+            ffmpeg = self._ffmpeg()
+            if ffmpeg is None:
+                raise PlayerError(
+                    "Atresplayer necesita ffmpeg embebido para unir vídeo y audio.\n"
+                    "Descarga la release latest-stable o ejecuta scripts\\fetch_ffmpeg.ps1."
+                )
+            session.set_option("ffmpeg-ffmpeg", str(ffmpeg))
+            session.set_option("ffmpeg-fout", "mpegts")
+            session.set_option("ffmpeg-no-validation", True)
+        return session
 
-        streams = session.streams(channel.url)
-        if not streams:
-            raise PlayerError("Sin stream (¿IP fuera de España o canal restringido?).")
-        stream = (
+    def _pick_stream(self, streams: dict[str, Any]) -> Any:
+        return (
             streams.get("best")
             or streams.get("1080p")
             or streams.get("720p")
             or next(iter(streams.values()))
         )
+
+    def _manifest_url(self, stream: Any) -> str | None:
+        to_url = getattr(stream, "to_url", None)
+        if callable(to_url):
+            try:
+                url = to_url()
+                if isinstance(url, str) and url.startswith("http"):
+                    return url
+            except Exception:  # noqa: BLE001
+                pass
+        url = getattr(stream, "url", None)
+        if isinstance(url, str) and url.startswith("http"):
+            return url
+        return None
+
+    def _play_streamlink_direct(self, channel: Channel) -> bool:
+        """DASH/HLS directo en libVLC (mejor para live que el pipe TS)."""
+        session = self._streamlink_session(channel, with_ffmpeg=False)
+        streams = session.streams(channel.url)
+        if not streams:
+            return False
+        stream = self._pick_stream(streams)
+        manifest = self._manifest_url(stream)
+        if not manifest:
+            return False
+
+        referer = channel.referer or "https://www.atresplayer.com/"
+        assert self._engine is not None
+        self._layout_window(channel.name)
+        self._engine.play_url(
+            manifest,
+            title=f"TV-Win · {channel.name}",
+            user_agent=_DEFAULT_UA,
+            referer=referer,
+            extra_options=[":demux=any"],
+        )
+        # Esperar a que arranque (evita quedarnos en Error/Ended inmediato)
+        for _ in range(24):
+            state = self._engine.get_state()
+            State = self._engine.State
+            if state in (State.Playing, State.Buffering):
+                self._last_channel = channel
+                self._last_media_url = manifest
+                self._piped = False
+                return True
+            if state in (State.Error, State.Ended):
+                break
+            time.sleep(0.25)
+        return False
+
+    def _play_streamlink_piped(self, channel: Channel) -> None:
+        session = self._streamlink_session(channel, with_ffmpeg=True)
+        streams = session.streams(channel.url)
+        if not streams:
+            raise PlayerError("Sin stream (¿IP fuera de España o canal restringido?).")
+        stream = self._pick_stream(streams)
 
         try:
             with _hidden_console_subprocesses():
@@ -411,14 +488,76 @@ class StreamPlayer:
             title=f"TV-Win · {channel.name}",
             user_agent=_DEFAULT_UA,
             referer=None,
-            extra_options=[":demux=ts", ":network-caching=2000"],
+            extra_options=[":demux=ts", ":network-caching=3000"],
         )
         self._last_channel = channel
         self._last_media_url = None
         self._piped = True
 
+    def _start_watchdog(self, channel: Channel) -> None:
+        """Reconecta live si VLC termina o el pipe TS se corta (tokens Atres caducan)."""
+        self._watch_stop.set()
+        stop = threading.Event()
+        self._watch_stop = stop
+        self._want_live = True
+
+        def watch() -> None:
+            bad = 0
+            while not stop.wait(2.0):
+                if not self._want_live or self._last_channel is not channel:
+                    return
+                if self._engine is None:
+                    return
+
+                state = self._engine.get_state()
+                State = self._engine.State
+                feed_dead = False
+                if self._piped:
+                    thread = self._relay_thread
+                    relay = self._relay
+                    feed_dead = (thread is not None and not thread.is_alive()) or (
+                        relay is not None and relay.closed
+                    )
+
+                healthy = state in (State.Playing, State.Buffering, State.Opening)
+                if feed_dead or state in (State.Ended, State.Error, State.Stopped):
+                    bad += 1
+                elif not healthy and not self._engine.is_playing():
+                    bad += 1
+                else:
+                    bad = 0
+
+                if bad < 3:
+                    continue
+                if not self._reconnect_lock.acquire(blocking=False):
+                    return
+                try:
+                    if stop.is_set() or not self._want_live:
+                        return
+                    if self._last_channel is not channel:
+                        return
+                    # Reabrir sin pasar por play() para no pelear el mismo lock.
+                    self._open_channel(channel)
+                except Exception:  # noqa: BLE001
+                    bad = 0
+                    time.sleep(2.0)
+                finally:
+                    try:
+                        self._reconnect_lock.release()
+                    except RuntimeError:
+                        pass
+                return
+
+        self._watch_thread = threading.Thread(target=watch, daemon=True)
+        self._watch_thread.start()
+
     def _play_via_streamlink(self, channel: Channel) -> None:
+        # Preferir manifiesto DASH/HLS en libVLC; el pipe TS solo como respaldo.
+        if self._play_streamlink_direct(channel):
+            self._start_watchdog(channel)
+            return
         self._play_streamlink_piped(channel)
+        self._start_watchdog(channel)
 
     def _play_mediaset(self, channel: Channel) -> None:
         from .mediaset import MediasetError, resolve_hls
@@ -442,8 +581,12 @@ class StreamPlayer:
             international=channel.international,
         )
         self._play_direct(patched, media_url)
+        self._start_watchdog(channel)
 
-    def play(self, channel: Channel) -> None:
+    def _open_channel(self, channel: Channel) -> None:
+        """Arranca un canal (asume que el llamador gestiona el lock de reconexión)."""
+        self._want_live = False
+        self._watch_stop.set()
         self.stop()
         if channel.is_mediaset:
             self._play_mediaset(channel)
@@ -457,6 +600,10 @@ class StreamPlayer:
             self._play_via_streamlink(channel)
         else:
             self._play_direct(channel, channel.url)
+
+    def play(self, channel: Channel) -> None:
+        with self._reconnect_lock:
+            self._open_channel(channel)
 
     def set_fullscreen(self, enabled: bool) -> None:
         self.options.fullscreen = enabled
