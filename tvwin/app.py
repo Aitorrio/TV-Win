@@ -16,6 +16,7 @@ from .logos import LogoCache
 from .paths import app_dir, asset_path, data_dir
 from .player import PlayerError, PlayerOptions, StreamPlayer
 from .updates import UpdateInfo, apply_update, check_latest, launch_updater
+from .video_window import list_monitors
 
 DEFAULT_PREFS: dict[str, Any] = {
     "group": "Nacionales",
@@ -28,6 +29,10 @@ DEFAULT_PREFS: dict[str, Any] = {
     "minimize_to_tray": False,
     "check_updates": True,
     "update_channel": "stable",
+    "projection": False,
+    "projection_monitor": 0,
+    "slate_color": "#000000",
+    "show_slate_logo": True,
 }
 
 
@@ -245,7 +250,7 @@ class TVWinApp(tk.Tk):
         self.only_playable_var = tk.BooleanVar(value=bool(self._prefs.get("only_stream", False)))
         ttk.Checkbutton(
             controls,
-            text="Solo HLS/Atres",
+            text="Solo reproducibles",
             variable=self.only_playable_var,
             command=self._on_filter_change,
         ).pack(side=tk.LEFT, padx=(0, 8))
@@ -344,6 +349,10 @@ class TVWinApp(tk.Tk):
         return PlayerOptions(
             geometry=str(self._prefs.get("geometry_mpv") or "80%"),
             fullscreen=bool(self._prefs.get("start_fullscreen", False)),
+            projection=bool(self._prefs.get("projection", False)),
+            monitor_index=int(self._prefs.get("projection_monitor") or 0),
+            slate_color=str(self._prefs.get("slate_color") or "#000000"),
+            show_slate_logo=bool(self._prefs.get("show_slate_logo", True)),
         )
 
     def _persist_prefs(self) -> None:
@@ -357,7 +366,11 @@ class TVWinApp(tk.Tk):
 
     def _bootstrap(self) -> None:
         try:
-            self._player = StreamPlayer(self._player_options())
+            self._player = StreamPlayer(
+                self._player_options(),
+                master=self,
+                on_window_close=lambda: self.status_var.set("Reproducción detenida"),
+            )
         except PlayerError as exc:
             messagebox.showerror("Reproductor no encontrado", str(exc))
             self.destroy()
@@ -391,7 +404,7 @@ class TVWinApp(tk.Tk):
                 "Sin navegador, sin cookies de webs de terceros\n"
                 "y sin publicidad de aplicaciones.\n\n"
                 "Catálogo: TDT Spain (fuentes de cada cadena).\n"
-                "Reproductor: motor mpv embebido.\n"
+                "Reproductor: libVLC embebido (proyección multi-monitor).\n"
                 "Licencia: MIT."
             ),
             style="Muted.TLabel",
@@ -425,13 +438,22 @@ class TVWinApp(tk.Tk):
         fs_var = tk.BooleanVar(value=bool(self._prefs.get("start_fullscreen", False)))
         tray_var = tk.BooleanVar(value=bool(self._prefs.get("minimize_to_tray", False)))
         upd_var = tk.BooleanVar(value=bool(self._prefs.get("check_updates", True)))
+        proj_var = tk.BooleanVar(value=bool(self._prefs.get("projection", False)))
+        logo_var = tk.BooleanVar(value=bool(self._prefs.get("show_slate_logo", True)))
         channel_raw = str(self._prefs.get("update_channel") or "stable")
         channel_label = "Beta" if channel_raw == "beta" else "Estable"
         channel_var = tk.StringVar(value=channel_label)
 
+        monitors = list_monitors()
+        mon_labels = [m.label for m in monitors] or ["principal"]
+        mon_idx = int(self._prefs.get("projection_monitor") or 0)
+        if mon_idx < 0 or mon_idx >= len(mon_labels):
+            mon_idx = 0
+        mon_var = tk.StringVar(value=mon_labels[mon_idx])
+
         row = ttk.Frame(frame)
         row.pack(fill=tk.X, pady=4)
-        ttk.Label(row, text="Tamaño ventana mpv").pack(side=tk.LEFT)
+        ttk.Label(row, text="Tamaño ventana de vídeo").pack(side=tk.LEFT)
         geo = ttk.Combobox(
             row,
             textvariable=geo_var,
@@ -456,6 +478,27 @@ class TVWinApp(tk.Tk):
             frame, text="Iniciar reproducción a pantalla completa", variable=fs_var
         ).pack(anchor=tk.W, pady=6)
         ttk.Checkbutton(
+            frame,
+            text="Modo proyección (vídeo a pantalla completa en otro monitor)",
+            variable=proj_var,
+        ).pack(anchor=tk.W, pady=4)
+
+        row_mon = ttk.Frame(frame)
+        row_mon.pack(fill=tk.X, pady=4)
+        ttk.Label(row_mon, text="Monitor de proyección").pack(side=tk.LEFT)
+        mon = ttk.Combobox(
+            row_mon,
+            textvariable=mon_var,
+            values=mon_labels,
+            state="readonly",
+            width=28,
+        )
+        mon.pack(side=tk.RIGHT)
+
+        ttk.Checkbutton(
+            frame, text="Mostrar logo en espera (slate)", variable=logo_var
+        ).pack(anchor=tk.W, pady=4)
+        ttk.Checkbutton(
             frame, text="Cerrar minimiza a la bandeja del sistema", variable=tray_var
         ).pack(anchor=tk.W, pady=4)
         ttk.Checkbutton(
@@ -467,13 +510,18 @@ class TVWinApp(tk.Tk):
             self._prefs["start_fullscreen"] = fs_var.get()
             self._prefs["minimize_to_tray"] = tray_var.get()
             self._prefs["check_updates"] = upd_var.get()
+            self._prefs["projection"] = proj_var.get()
+            self._prefs["show_slate_logo"] = logo_var.get()
+            try:
+                self._prefs["projection_monitor"] = mon_labels.index(mon_var.get())
+            except ValueError:
+                self._prefs["projection_monitor"] = 0
             self._prefs["update_channel"] = (
                 "beta" if channel_var.get().strip().lower().startswith("beta") else "stable"
             )
             _save_prefs(self._prefs)
             if self._player is not None:
-                self._player.options.geometry = str(self._prefs["geometry_mpv"])
-                self._player.options.fullscreen = bool(self._prefs["start_fullscreen"])
+                self._player.options = self._player_options()
             if tray_var.get():
                 self._ensure_tray()
             elif self._tray_icon is not None:
@@ -525,7 +573,9 @@ class TVWinApp(tk.Tk):
         for channel in self._channels:
             if only_fav and channel.id not in self._favorites:
                 continue
-            if only and not (channel.is_direct_stream or channel.via_streamlink):
+            if only and not (
+                channel.is_direct_stream or channel.via_streamlink or channel.is_mediaset
+            ):
                 continue
             if ambit != "Todos" and channel.ambit != ambit:
                 continue
@@ -824,7 +874,8 @@ class TVWinApp(tk.Tk):
     def _quit_app(self) -> None:
         self._quitting = True
         if self._player is not None:
-            self._player.stop()
+            self._player.destroy()
+            self._player = None
         self._persist_prefs()
         self._stop_tray()
         self.destroy()

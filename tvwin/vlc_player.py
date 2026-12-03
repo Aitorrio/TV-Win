@@ -1,0 +1,105 @@
+"""Wrapper fino sobre libVLC (python-vlc)."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from .vlc_runtime import prepare_vlc_env
+
+_DEFAULT_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/137.0.0.0 Safari/537.36"
+)
+
+
+class VlcEngine:
+    def __init__(self) -> None:
+        prepare_vlc_env()
+        import vlc  # noqa: WPS433 — import tras PATH
+
+        self._vlc = vlc
+        # quiet + sin UI nativa; el vídeo va a nuestro HWND
+        self._instance = vlc.Instance(
+            "--intf",
+            "dummy",
+            "--no-video-title-show",
+            "--network-caching=1500",
+            "--live-caching=1500",
+            "--file-caching=1000",
+            "--avcodec-hw=any",
+            "--quiet",
+        )
+        if self._instance is None:
+            raise RuntimeError("No se pudo crear instancia VLC")
+        self._player = self._instance.media_player_new()
+        self._media: Any = None
+
+    @property
+    def raw_player(self) -> Any:
+        return self._player
+
+    def set_hwnd(self, hwnd: int) -> None:
+        # Windows: set_hwnd; otras plataformas set_xwindow / set_nsobject
+        set_hwnd = getattr(self._player, "set_hwnd", None)
+        if callable(set_hwnd):
+            set_hwnd(hwnd)
+            return
+        set_xwindow = getattr(self._player, "set_xwindow", None)
+        if callable(set_xwindow):
+            set_xwindow(hwnd)
+
+    def play_url(
+        self,
+        url: str,
+        *,
+        title: str = "TV-Win",
+        user_agent: str = _DEFAULT_UA,
+        referer: str | None = None,
+        extra_options: list[str] | None = None,
+    ) -> None:
+        opts: list[str] = [
+            f":http-user-agent={user_agent}",
+            ":no-video-title-show",
+        ]
+        if referer:
+            opts.append(f":http-referrer={referer}")
+            opts.append(f":http-extra-headers=Referer: {referer}\r\n")
+        if extra_options:
+            opts.extend(extra_options)
+
+        media = self._instance.media_new(url)
+        for opt in opts:
+            media.add_option(opt)
+        media.set_meta(self._vlc.Meta.Title, title)
+        self._media = media
+        self._player.set_media(media)
+        if self._player.play() == -1:
+            raise RuntimeError("VLC no pudo iniciar la reproducción")
+
+    def stop(self) -> None:
+        try:
+            self._player.stop()
+        except Exception:  # noqa: BLE001
+            pass
+        self._media = None
+
+    def pause(self, do_pause: bool = True) -> None:
+        self._player.set_pause(1 if do_pause else 0)
+
+    def is_playing(self) -> bool:
+        try:
+            return bool(self._player.is_playing())
+        except Exception:  # noqa: BLE001
+            return False
+
+    def release(self) -> None:
+        self.stop()
+        try:
+            self._player.release()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self._instance.release()
+        except Exception:  # noqa: BLE001
+            pass

@@ -48,9 +48,9 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt pyinstaller
 
-      - name: Fetch embedded mpv
+      - name: Fetch embedded VLC
         shell: pwsh
-        run: ./scripts/fetch_mpv.ps1
+        run: ./scripts/fetch_vlc.ps1
 
       - name: Fetch embedded ffmpeg
         shell: pwsh
@@ -67,24 +67,27 @@ jobs:
             --clean `
             --icon "assets/tv-win.ico" `
             --add-data "assets;assets" `
-            --add-binary "player/mpv.exe;player" `
+            --add-data "player/vlc;player/vlc" `
             --add-binary "player/ffmpeg.exe;player" `
             --collect-all streamlink `
             --collect-all pystray `
+            --collect-all vlc `
             --hidden-import streamlink.plugins.atresplayer `
             --hidden-import PIL `
             --hidden-import PIL._tkinter_finder `
             --hidden-import truststore `
+            --hidden-import vlc `
             --collect-all truststore `
             main.py
           New-Item -ItemType Directory -Force -Path "dist/TV-Win/player" | Out-Null
-          Copy-Item "player/mpv.exe" "dist/TV-Win/player/mpv.exe" -Force
           Copy-Item "player/ffmpeg.exe" "dist/TV-Win/player/ffmpeg.exe" -Force
+          if (Test-Path "dist/TV-Win/player/vlc") { Remove-Item "dist/TV-Win/player/vlc" -Recurse -Force }
+          Copy-Item -Recurse -Force "player/vlc" "dist/TV-Win/player/vlc"
           New-Item -ItemType Directory -Force -Path "dist/TV-Win/assets" | Out-Null
           Copy-Item -Recurse -Force "assets/*" "dist/TV-Win/assets/"
           Set-Content -Path "dist/TV-Win/version.txt" -Value "${{ steps.meta.outputs.version }}" -Encoding utf8
-          if (-not (Test-Path "dist/TV-Win/player/mpv.exe") -and -not (Test-Path "dist/TV-Win/_internal/player/mpv.exe")) {
-            throw "Build sin mpv.exe"
+          if (-not (Test-Path "dist/TV-Win/player/vlc/libvlc.dll") -and -not (Test-Path "dist/TV-Win/_internal/player/vlc/libvlc.dll")) {
+            throw "Build sin libvlc.dll"
           }
           if (-not (Test-Path "dist/TV-Win/player/ffmpeg.exe") -and -not (Test-Path "dist/TV-Win/_internal/player/ffmpeg.exe")) {
             throw "Build sin ffmpeg.exe"
@@ -106,6 +109,7 @@ jobs:
           3. Elige un canal (doble clic o Ver canal)
 
           Controles: Enter ver · Esc parar · F favorito · F11 pantalla · PgUp/PgDn zap
+          Ajustes: modo proyección multi-monitor
           "@ | Set-Content -Path "dist/TV-Win/LEEME.txt" -Encoding UTF8
           $zip = "TV-Win-windows-x64.zip"
           if (Test-Path $zip) { Remove-Item $zip -Force }
@@ -132,9 +136,12 @@ jobs:
 
             Portable para Windows x64. Extrae y ejecuta `TV-Win.exe`.
 
+            - Reproductor propio con **libVLC** (sin mpv externo)
+            - Modo **proyección** multi-monitor
+            - Mediaset vía catálogo v2 / stream10 (DAI desktop, anuncios de cadena)
+            - Atresplayer: Streamlink + ffmpeg → libVLC
             - TLS con certificados de Windows (antivirus / proxy)
-            - Atresplayer: Streamlink + ffmpeg → mpv (sin ventana CMD)
-            - Favoritos, zapping, pantalla completa, logos y bandeja
+            - Favoritos, zapping, logos y bandeja
             - Actualización desde la propia app (Estable / Beta)
 
             Autor: **Aitor Riolobos (EA4HBL)** · https://github.com/Aitorrio

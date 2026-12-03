@@ -1,35 +1,28 @@
-"""Lanza el reproductor (mpv embebido o del sistema) + Streamlink para Atresplayer."""
+"""Reproductor TV-Win: libVLC embebido + Streamlink/ffmpeg para Atresplayer."""
 
 from __future__ import annotations
 
 import os
 import shutil
+import socket
 import subprocess
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 from .channels import Channel
-from .paths import vendor_ffmpeg, vendor_mpv
+from .paths import vendor_ffmpeg
+from .video_window import MonitorInfo, VideoWindow, list_monitors
+from .vlc_player import VlcEngine
 
-MPV_CANDIDATES = (
-    Path(r"C:\Program Files\MPV Player\mpv.exe"),
-    Path(r"C:\Program Files\mpv\mpv.exe"),
-    Path(r"C:\Program Files (x86)\MPV Player\mpv.exe"),
-)
-VLC_CANDIDATES = (
-    Path(r"C:\Program Files\VideoLAN\VLC\vlc.exe"),
-    Path(r"C:\Program Files (x86)\VideoLAN\VLC\vlc.exe"),
-)
-
-# Evita ventanas de consola al lanzar mpv / helpers en Windows.
 _CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 _DEFAULT_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/120.0.0.0 Safari/537.36"
+    "Chrome/137.0.0.0 Safari/537.36"
 )
 
 
@@ -39,10 +32,6 @@ class PlayerError(RuntimeError):
 
 @contextmanager
 def _hidden_console_subprocesses() -> Iterator[None]:
-    """
-    Streamlink lanza ffmpeg.exe (subsystem consola) sin CREATE_NO_WINDOW.
-    Parche temporal de Popen para no abrir CMD al muxear DASH.
-    """
     if os.name != "nt":
         yield
         return
@@ -52,7 +41,6 @@ def _hidden_console_subprocesses() -> Iterator[None]:
     def patched(*args: Any, **kwargs: Any):  # noqa: ANN401
         flags = kwargs.get("creationflags", 0) or 0
         kwargs["creationflags"] = flags | _CREATE_NO_WINDOW
-        # Evita consola heredada / flash de ventana.
         startupinfo = kwargs.get("startupinfo")
         if startupinfo is None:
             startupinfo = subprocess.STARTUPINFO()
@@ -72,51 +60,130 @@ def _hidden_console_subprocesses() -> Iterator[None]:
 class PlayerOptions:
     geometry: str = "80%"
     fullscreen: bool = False
+    projection: bool = False
+    monitor_index: int = 0
+    slate_color: str = "#000000"
+    show_slate_logo: bool = True
+
+
+class _TsRelay:
+    """Sirve un MPEG-TS en vivo por HTTP local para que libVLC lo reproduzca."""
+
+    def __init__(self) -> None:
+        self._chunks: list[bytes] = []
+        self._cond = threading.Condition()
+        self._closed = False
+        self._server: ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+        self.url = ""
+
+    def start(self) -> str:
+        relay = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                self.send_response(200)
+                self.send_header("Content-Type", "video/mp2t")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                index = 0
+                try:
+                    while True:
+                        with relay._cond:
+                            while index >= len(relay._chunks) and not relay._closed:
+                                relay._cond.wait(timeout=1.0)
+                            if index >= len(relay._chunks):
+                                if relay._closed:
+                                    break
+                                continue
+                            chunk = relay._chunks[index]
+                            index += 1
+                        self.wfile.write(chunk)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+
+            def log_message(self, *_args: Any) -> None:  # noqa: ANN401
+                return
+
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        sock.close()
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+        self.url = f"http://127.0.0.1:{port}/live.ts"
+        return self.url
+
+    def push(self, data: bytes) -> None:
+        if not data:
+            return
+        with self._cond:
+            self._chunks.append(data)
+            # limitar RAM (~32 MB)
+            total = sum(len(c) for c in self._chunks)
+            while total > 32 * 1024 * 1024 and len(self._chunks) > 8:
+                dropped = self._chunks.pop(0)
+                total -= len(dropped)
+            self._cond.notify_all()
+
+    def close(self) -> None:
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
+        if self._server is not None:
+            try:
+                self._server.shutdown()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                self._server.server_close()
+            except Exception:  # noqa: BLE001
+                pass
+        self._server = None
 
 
 class StreamPlayer:
-    def __init__(self, options: PlayerOptions | None = None) -> None:
-        self._process: subprocess.Popen[bytes] | None = None
-        self._backend = self._detect_backend()
+    def __init__(
+        self,
+        options: PlayerOptions | None = None,
+        *,
+        master: Any = None,
+        on_window_close: Callable[[], None] | None = None,
+    ) -> None:
         self.options = options or PlayerOptions()
+        self._master = master
+        self._on_window_close = on_window_close
+        self._engine: VlcEngine | None = None
+        self._window: VideoWindow | None = None
         self._last_channel: Channel | None = None
         self._last_media_url: str | None = None
         self._piped = False
-        self._stream_fd: Any | None = None
+        self._relay: _TsRelay | None = None
         self._relay_stop = threading.Event()
         self._relay_thread: threading.Thread | None = None
+        self._stream_fd: Any | None = None
+        self._ui_lock = threading.Lock()
+
+        try:
+            self._engine = VlcEngine()
+        except Exception as exc:  # noqa: BLE001
+            raise PlayerError(
+                "Falta el motor de vídeo de TV-Win (libVLC).\n"
+                "Ejecuta scripts\\fetch_vlc.ps1 o descarga la release oficial."
+            ) from exc
 
     @property
     def backend_name(self) -> str:
-        return self._backend[0]
+        return "libvlc"
 
     @property
     def backend_path(self) -> Path:
-        return self._backend[1]
+        from .vlc_runtime import vlc_dir
 
-    def _detect_backend(self) -> tuple[str, Path]:
-        bundled = vendor_mpv()
-        if bundled is not None:
-            return "mpv", bundled
-
-        for candidate in MPV_CANDIDATES:
-            if candidate.is_file():
-                return "mpv", candidate
-        mpv = shutil.which("mpv")
-        if mpv:
-            return "mpv", Path(mpv)
-
-        for candidate in VLC_CANDIDATES:
-            if candidate.is_file():
-                return "vlc", candidate
-        vlc = shutil.which("vlc")
-        if vlc:
-            return "vlc", Path(vlc)
-
-        raise PlayerError(
-            "Falta el motor de vídeo de TV-Win (mpv embebido).\n"
-            "Descarga la release oficial o vuelve a generar el portable."
-        )
+        return vlc_dir() or Path(".")
 
     def _ffmpeg(self) -> Path | None:
         bundled = vendor_ffmpeg()
@@ -125,39 +192,81 @@ class StreamPlayer:
         found = shutil.which("ffmpeg")
         return Path(found) if found else None
 
-    def _creationflags(self, *, pipe_stdin: bool = False) -> int:
-        if os.name != "nt":
-            return 0
-        # CREATE_NEW_PROCESS_GROUP rompe el stdin pipe hacia mpv en Windows.
-        if pipe_stdin:
-            return _CREATE_NO_WINDOW
-        return _CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP  # type: ignore[attr-defined]
+    def _on_ui(self, fn: Callable[[], Any], timeout: float = 15.0) -> Any:
+        """Ejecuta callbacks de Tk en el hilo principal."""
+        if self._master is None:
+            return fn()
+        try:
+            if threading.current_thread() is threading.main_thread():
+                return fn()
+        except Exception:  # noqa: BLE001
+            pass
 
-    def _mpv_window_args(self, title: str, *, from_pipe: bool = False) -> list[str]:
-        args = [
-            "--force-window=immediate",
-            "--keep-open=yes" if from_pipe else "--keep-open=no",
-            "--terminal=no",
-            "--osc=yes",
-            "--ytdl=no",
-            f"--title={title}",
-            f"--user-agent={_DEFAULT_UA}",
-            "--aid=auto",
-        ]
-        if from_pipe:
-            # MPEG-TS remuxeado por Streamlink+ffmpeg
-            args.extend(
-                [
-                    "--cache=yes",
-                    "--force-seekable=no",
-                ]
+        done = threading.Event()
+        box: dict[str, Any] = {}
+
+        def wrap() -> None:
+            try:
+                box["value"] = fn()
+            except Exception as exc:  # noqa: BLE001
+                box["error"] = exc
+            finally:
+                done.set()
+
+        with self._ui_lock:
+            self._master.after(0, wrap)
+            if not done.wait(timeout=timeout):
+                raise PlayerError("La interfaz de vídeo no respondió a tiempo.")
+        if "error" in box:
+            raise box["error"]
+        return box.get("value")
+
+    def _ensure_window(self) -> VideoWindow:
+        if self._master is None:
+            raise PlayerError("Ventana de vídeo no inicializada.")
+        if self._window is None or not self._window.winfo_exists():
+            self._window = VideoWindow(
+                self._master,
+                slate_color=self.options.slate_color,
+                show_logo=self.options.show_slate_logo,
+                on_close=self._handle_video_close,
             )
-        if self.options.fullscreen:
-            args.append("--fs")
+        assert self._engine is not None
+        self._engine.set_hwnd(self._window.hwnd())
+        return self._window
+
+    def _handle_video_close(self) -> None:
+        self.stop()
+        if self._window is not None:
+            try:
+                self._window.withdraw()
+            except Exception:  # noqa: BLE001
+                pass
+        if self._on_window_close is not None:
+            self._on_window_close()
+
+    def _layout_window_sync(self, channel_name: str) -> VideoWindow:
+        win = self._ensure_window()
+        win.set_title_channel(channel_name)
+        win.hide_slate()
+        monitors = list_monitors()
+        if self.options.projection and monitors:
+            idx = max(0, min(self.options.monitor_index, len(monitors) - 1))
+            mon: MonitorInfo = monitors[idx]
+            win.place_on_monitor(mon, fullscreen=True)
         else:
-            geometry = (self.options.geometry or "80%").strip() or "80%"
-            args.append(f"--geometry={geometry}")
-        return args
+            win.place_windowed(self.options.geometry)
+            if self.options.fullscreen:
+                win.set_fullscreen(True)
+        win.deiconify()
+        win.lift()
+        win.update_idletasks()
+        assert self._engine is not None
+        self._engine.set_hwnd(win.hwnd())
+        return win
+
+    def _layout_window(self, channel_name: str) -> VideoWindow:
+        return self._on_ui(lambda: self._layout_window_sync(channel_name))
 
     def stop(self) -> None:
         self._relay_stop.set()
@@ -168,77 +277,59 @@ class StreamPlayer:
                 fd.close()
             except Exception:  # noqa: BLE001
                 pass
-        if self._process is not None:
-            if self._process.poll() is None:
-                try:
-                    if self._process.stdin is not None:
-                        self._process.stdin.close()
-                except Exception:  # noqa: BLE001
-                    pass
-                self._process.terminate()
-                try:
-                    self._process.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    self._process.kill()
-            self._process = None
+        if self._relay is not None:
+            self._relay.close()
+            self._relay = None
+        if self._engine is not None:
+            self._engine.stop()
         self._piped = False
         self._relay_thread = None
 
-    def _play_direct(self, channel: Channel, media_url: str) -> None:
-        name = self.backend_name
-        exe = str(self.backend_path)
-        title = f"TV-Win · {channel.name}"
-        extra: list[str] = []
-        if name == "mpv":
-            if channel.referer:
-                extra.append(f"--referrer={channel.referer}")
-                extra.append(f"--http-header-fields=Referer: {channel.referer}")
-            args = [exe, *self._mpv_window_args(title), *extra, media_url]
-        else:
-            args = [
-                exe,
-                "--fullscreen" if self.options.fullscreen else "--no-fullscreen",
-                f"--meta-title={title}",
-                media_url,
-            ]
+        def slate() -> None:
+            if self._window is not None:
+                try:
+                    if self._window.winfo_exists():
+                        self._window.show_slate()
+                except Exception:  # noqa: BLE001
+                    pass
 
-        self._process = subprocess.Popen(
-            args,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=self._creationflags(pipe_stdin=False),
-            stdin=subprocess.DEVNULL,
+        try:
+            self._on_ui(slate, timeout=3.0)
+        except Exception:  # noqa: BLE001
+            slate()
+
+    def _play_url(self, channel: Channel, media_url: str, *, referer: str | None) -> None:
+        assert self._engine is not None
+        self._layout_window(channel.name)
+        self._engine.play_url(
+            media_url,
+            title=f"TV-Win · {channel.name}",
+            user_agent=_DEFAULT_UA,
+            referer=referer,
         )
         self._last_channel = channel
         self._last_media_url = media_url
         self._piped = False
 
-    def _relay_to_mpv(self, fd: Any, proc: subprocess.Popen[bytes]) -> None:
+    def _play_direct(self, channel: Channel, media_url: str) -> None:
+        self._play_url(channel, media_url, referer=channel.referer)
+
+    def _feed_relay(self, fd: Any, first: bytes, relay: _TsRelay) -> None:
         try:
+            relay.push(first)
             while not self._relay_stop.is_set():
                 chunk = fd.read(64 * 1024)
                 if not chunk:
                     break
-                if proc.stdin is None:
-                    break
-                try:
-                    proc.stdin.write(chunk)
-                    proc.stdin.flush()
-                except (BrokenPipeError, OSError):
-                    break
+                relay.push(chunk)
         finally:
             try:
                 fd.close()
             except Exception:  # noqa: BLE001
                 pass
-            if proc.stdin is not None:
-                try:
-                    proc.stdin.close()
-                except Exception:  # noqa: BLE001
-                    pass
+            relay.close()
 
     def _play_streamlink_piped(self, channel: Channel) -> None:
-        """DASH Atresplayer: Streamlink + ffmpeg mux → pipe MPEG-TS a mpv."""
         try:
             from streamlink import Streamlink
         except ImportError as exc:
@@ -267,9 +358,7 @@ class StreamPlayer:
 
         streams = session.streams(channel.url)
         if not streams:
-            raise PlayerError(
-                "Sin stream (¿IP fuera de España o canal restringido?)."
-            )
+            raise PlayerError("Sin stream (¿IP fuera de España o canal restringido?).")
         stream = (
             streams.get("best")
             or streams.get("1080p")
@@ -278,7 +367,6 @@ class StreamPlayer:
         )
 
         try:
-            # open() arranca ffmpeg; hay que ocultar su consola en Windows.
             with _hidden_console_subprocesses():
                 fd = stream.open()
                 first = fd.read(256 * 1024)
@@ -292,46 +380,34 @@ class StreamPlayer:
                 fd.close()
             except Exception:  # noqa: BLE001
                 pass
-            raise PlayerError(
-                "Streamlink no generó medios (¿falta ffmpeg o GEO?)."
-            )
+            raise PlayerError("Streamlink no generó medios (¿falta ffmpeg o GEO?).")
 
-        title = f"TV-Win · {channel.name}"
-        args = [
-            str(self.backend_path),
-            *self._mpv_window_args(title, from_pipe=True),
-            "-",
-        ]
+        relay = _TsRelay()
+        local_url = relay.start()
+        self._relay = relay
         self._relay_stop.clear()
         self._stream_fd = fd
-        self._process = subprocess.Popen(
-            args,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=self._creationflags(pipe_stdin=True),
-        )
-        assert self._process.stdin is not None
-        try:
-            self._process.stdin.write(first)
-            self._process.stdin.flush()
-        except (BrokenPipeError, OSError) as exc:
-            self.stop()
-            raise PlayerError(f"mpv rechazó el stream: {exc}") from exc
-
         self._relay_thread = threading.Thread(
-            target=self._relay_to_mpv,
-            args=(fd, self._process),
+            target=self._feed_relay,
+            args=(fd, first, relay),
             daemon=True,
         )
         self._relay_thread.start()
+
+        assert self._engine is not None
+        self._layout_window(channel.name)
+        self._engine.play_url(
+            local_url,
+            title=f"TV-Win · {channel.name}",
+            user_agent=_DEFAULT_UA,
+            referer=None,
+            extra_options=[":demux=ts", ":network-caching=2000"],
+        )
         self._last_channel = channel
         self._last_media_url = None
         self._piped = True
 
     def _play_via_streamlink(self, channel: Channel) -> None:
-        if self.backend_name != "mpv":
-            raise PlayerError("Atresplayer requiere mpv (no VLC) en esta versión.")
         self._play_streamlink_piped(channel)
 
     def _play_mediaset(self, channel: Channel) -> None:
@@ -352,13 +428,14 @@ class StreamPlayer:
             referer="https://www.mediasetinfinity.es/",
             starover=channel.starover,
             attributes=channel.attributes,
+            streamtype=channel.streamtype,
             international=channel.international,
         )
         self._play_direct(patched, media_url)
 
     def play(self, channel: Channel) -> None:
         self.stop()
-        if channel.needs_webview:
+        if channel.is_mediaset:
             self._play_mediaset(channel)
             return
         if not channel.playable:
@@ -372,8 +449,19 @@ class StreamPlayer:
             self._play_direct(channel, channel.url)
 
     def set_fullscreen(self, enabled: bool) -> None:
-        """Relanza el stream actual con/sin pantalla completa."""
         self.options.fullscreen = enabled
+        if self.options.projection:
+            return
+
+        def apply() -> None:
+            if self._window is not None and self._window.winfo_exists():
+                self._window.set_fullscreen(enabled)
+
+        try:
+            self._on_ui(apply, timeout=3.0)
+            return
+        except Exception:  # noqa: BLE001
+            pass
         channel = self._last_channel
         if channel is None:
             return
@@ -385,8 +473,45 @@ class StreamPlayer:
         self._play_direct(channel, media)
 
     def toggle_fullscreen(self) -> bool:
-        self.set_fullscreen(not self.options.fullscreen)
-        return self.options.fullscreen
+        if self.options.projection:
+            return True
+
+        def toggle() -> bool:
+            if self._window is not None and self._window.winfo_exists():
+                enabled = self._window.toggle_fullscreen()
+                self.options.fullscreen = enabled
+                return enabled
+            self.options.fullscreen = not self.options.fullscreen
+            return self.options.fullscreen
+
+        try:
+            return bool(self._on_ui(toggle, timeout=3.0))
+        except Exception:  # noqa: BLE001
+            self.set_fullscreen(not self.options.fullscreen)
+            return self.options.fullscreen
 
     def is_running(self) -> bool:
-        return self._process is not None and self._process.poll() is None
+        if self._engine is None:
+            return False
+        return self._engine.is_playing() or (
+            self._last_channel is not None and self._window is not None
+        )
+
+    def destroy(self) -> None:
+        self.stop()
+
+        def kill_window() -> None:
+            if self._window is not None:
+                try:
+                    self._window.destroy()
+                except Exception:  # noqa: BLE001
+                    pass
+                self._window = None
+
+        try:
+            self._on_ui(kill_window, timeout=3.0)
+        except Exception:  # noqa: BLE001
+            kill_window()
+        if self._engine is not None:
+            self._engine.release()
+            self._engine = None

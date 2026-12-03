@@ -1,4 +1,4 @@
-"""Resuelve streams Mediaset Infinity como la APK: SSAI/HLS con anuncios de la cadena."""
+"""Resuelve streams Mediaset Infinity como TDT Spain stream10 (DAI desktop)."""
 
 from __future__ import annotations
 
@@ -13,12 +13,16 @@ from pathlib import Path
 NOWNEXT_URL = (
     "https://services-ott-prod-fe.mediaset.net/esp/static/nownext/v3.0/nownext.json"
 )
+LOGIN_URL = (
+    "https://services-ott-prod-fe.mediaset.net/esp/idm/v3.0/anonymous/login"
+)
 SSAI_TMPL = "https://pubads.g.doubleclick.net/ssai/event/{asset}/streams"
 USER_AGENT = (
-    "Mozilla/5.0 (Linux; Android 13; Pixel 6) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/137.0.0.0 Mobile Safari/537.36"
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36"
 )
 CACHE_TTL = 6 * 60 * 60
+ORIGIN = "https://www.mediasetinfinity.es"
 
 
 class MediasetError(RuntimeError):
@@ -34,8 +38,8 @@ def _cache_path() -> Path:
 def _http_json(url: str, *, data: bytes | None = None, form: bool = False) -> dict:
     headers = {
         "User-Agent": USER_AGENT,
-        "Origin": "https://www.mediasetinfinity.es",
-        "Referer": "https://www.mediasetinfinity.es/",
+        "Origin": ORIGIN,
+        "Referer": ORIGIN + "/",
         "Accept": "application/json, text/plain, */*",
     }
     if data is not None:
@@ -87,13 +91,34 @@ def _stations(nownext: dict) -> list[dict]:
 
 def _dai_asset(station: dict) -> str | None:
     mapping = station.get("mediasetstation$daiAssetKeyMap") or {}
-    raw = mapping.get("*|mobile") or mapping.get("*|browser")
+    # stream10 / escritorio: preferir browser; mobile como respaldo (mismo asset hoy)
+    raw = mapping.get("*|browser") or mapping.get("*|mobile")
     if not raw:
         return None
-    # Formato típico: "hls|Kij3D1mCTmCxREg3up5wFQ"
     if "|" in raw:
         return raw.split("|", 1)[1].strip() or None
     return raw.strip() or None
+
+
+def _anonymous_guid() -> str:
+    """Intenta login anónimo Mediaset; si falla, UUID local (SSAI lo acepta)."""
+    try:
+        data = _http_json(LOGIN_URL, data=b"{}", form=False)
+    except MediasetError:
+        return str(uuid.uuid4())
+
+    for key in ("guid", "uid", "id"):
+        if data.get(key):
+            return str(data[key])
+    resp = data.get("response") or data.get("data") or {}
+    if isinstance(resp, dict):
+        for key in ("guid", "uid", "id", "userId"):
+            if resp.get(key):
+                return str(resp[key])
+        user = resp.get("user") or {}
+        if isinstance(user, dict) and user.get("guid"):
+            return str(user["guid"])
+    return str(uuid.uuid4())
 
 
 def find_station(page_url: str = "", name: str = "") -> dict | None:
@@ -117,7 +142,6 @@ def find_station(page_url: str = "", name: str = "") -> dict | None:
         if name_l and title == name_l:
             return station
 
-    # Match por slug en URL: .../directo/cuatro/
     slug = ""
     if "/directo/" in page:
         slug = page.rsplit("/directo/", 1)[-1].strip("/")
@@ -133,7 +157,7 @@ def find_station(page_url: str = "", name: str = "") -> dict | None:
 
 
 def resolve_hls(page_url: str, *, name: str = "") -> str:
-    """Devuelve un manifiesto HLS temporal (con anuncios de la cadena vía SSAI)."""
+    """Manifiesto HLS SSAI con perfil desktop (mismo datamediaSelectorAlt que la APK)."""
     station = find_station(page_url, name)
     if station is None:
         raise MediasetError(
@@ -145,14 +169,22 @@ def resolve_hls(page_url: str, *, name: str = "") -> str:
             f"{station.get('title') or name} no publica asset DAI/HLS abierto."
         )
 
+    guid = _anonymous_guid()
+    page = page_url or (station.get("mediasetstation$videoPageUrl") or ORIGIN + "/")
+    # Exacto al catálogo stream10 de TDT Spain canalesv2:
+    # device=desktop&os=desktop&userType=infinity&raw_ppid&puid&tad=0
+    cust = (
+        f"device=desktop&os=desktop&userType=infinity"
+        f"&raw_ppid={guid}&puid={guid}&tad=0"
+    )
     form = urllib.parse.urlencode(
         {
-            "ppid": str(uuid.uuid4()),
+            "ppid": guid,
             "vpa": "auto",
             "wta": "1",
             "vpmute": "0",
-            "cust_params": "device=mobile&os=android&userType=infinity",
-            "url": page_url or (station.get("mediasetstation$videoPageUrl") or ""),
+            "cust_params": cust,
+            "url": page,
         }
     ).encode("utf-8")
 

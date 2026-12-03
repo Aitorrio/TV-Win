@@ -4,7 +4,7 @@
 
 Desarrollado por **[Aitor Riolobos (EA4HBL)](https://github.com/Aitorrio)**.
 
-El catálogo se obtiene de la misma fuente pública que usa [TDT Spain](https://www.tdtspain.com/). La reproducción usa un motor **mpv embebido** (no hace falta instalar reproductores aparte en la release).
+El catálogo se obtiene de la misma fuente pública que usa [TDT Spain](https://www.tdtspain.com/) (`canalesv2`). La reproducción usa **libVLC embebido** (ventana propia, modo proyección).
 
 ## Descargar
 
@@ -25,9 +25,9 @@ La app puede comprobar y aplicar actualizaciones sola (Ajustes → canal Estable
 
 | Tipo | Ejemplos | Cómo |
 |------|----------|------|
-| HLS directo | La 1, La 2, TRECE | mpv |
-| Atresmedia | Antena 3, laSexta, Neox… | Streamlink + ffmpeg (mux DASH) → mpv |
-| Mediaset | Cuatro, Telecinco, FDF… | HLS SSAI → mpv (anuncios de la cadena) |
+| HLS directo | La 1, La 2, TRECE | libVLC |
+| Atresmedia | Antena 3, laSexta, Neox… | Streamlink + ffmpeg (mux DASH) → libVLC |
+| Mediaset | Cuatro, Telecinco, FDF… | stream10 / DAI desktop → HLS SSAI (anuncios de la cadena) |
 
 Algunos canales pueden exigir IP en España (GEO).
 
@@ -39,11 +39,13 @@ Algunos canales pueden exigir IP en España (GEO).
 | `Esc` | Detener |
 | `F5` | Actualizar catálogo |
 | `F` | Marcar / quitar favorito |
-| `F11` | Pantalla completa (mpv) |
+| `F11` | Pantalla completa |
 | `PgUp` / `PgDn` | Canal anterior / siguiente |
 | `Ctrl` + `,` | Ajustes |
 
-También: filtro **Favoritos**, clic en ★/☆ de la lista y bandeja del sistema (opcional en Ajustes).
+En **Ajustes** puedes activar el modo proyección (vídeo a pantalla completa en otro monitor).
+
+También: filtro **Favoritos**, clic en ★/☆ de la lista y bandeja del sistema (opcional).
 
 ## Desarrollo
 
@@ -51,9 +53,11 @@ Requisitos: Python 3.12+, Windows.
 
 ```bat
 python -m pip install -r requirements.txt
+powershell -ExecutionPolicy Bypass -File scripts\fetch_vlc.ps1
+powershell -ExecutionPolicy Bypass -File scripts\fetch_ffmpeg.ps1
 ```
 
-Coloca `mpv.exe` en `player\` (o genera el portable) y ejecuta:
+Ejecuta:
 
 ```bat
 run.bat
@@ -70,7 +74,7 @@ build_portable.bat
 - Push a **`main`** → release rolling **`latest-stable`**
 - Push a **`beta`** → release rolling **`latest-beta`** (prerelease)
 
-Cada build embebe mpv, iconos y `version.txt`. El cuerpo de la release incluye el marcador de versión para el actualizador in-app.
+Cada build embebe libVLC, ffmpeg, iconos y `version.txt`.
 
 ## Aviso legal
 
@@ -78,4 +82,4 @@ TV-Win no aloja ni redistribuye emisiones: enlaza fuentes públicas de cada cade
 
 ## Licencia
 
-MIT © Aitor Riolobos (EA4HBL)
+MIT.

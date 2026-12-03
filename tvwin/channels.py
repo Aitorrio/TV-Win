@@ -1,4 +1,4 @@
-"""Carga canales desde el catálogo público de TDT Spain (misma fuente que la APK)."""
+"""Carga canales desde el catálogo público de TDT Spain (canalesv2 / stream10)."""
 
 from __future__ import annotations
 
@@ -10,12 +10,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 # Descubierto en TDTSpain.apk: versionvN.json + canalesvN.json
-VERSION_URL = "https://www.tdtspain.com/canales/versionv1.json"
-CHANNELS_URL = "https://www.tdtspain.com/canales/canalesv1.json"
-USER_AGENT = "TV-Win/1.3 (personal; compatible; +https://github.com/Aitorrio/TV-Win)"
+VERSION_URL = "https://www.tdtspain.com/canales/versionv2.json"
+CHANNELS_URL = "https://www.tdtspain.com/canales/canalesv2.json"
+USER_AGENT = "TV-Win/1.4 (personal; compatible; +https://github.com/Aitorrio/TV-Win)"
 CACHE_TTL_SECONDS = 6 * 60 * 60
 
-# Grupos preferentes (orden de la app Android: Nacionales primero).
 GROUP_PRIORITY = (
     "Nacionales",
     "Informativos",
@@ -29,6 +28,16 @@ GROUP_PRIORITY = (
 )
 
 
+def _attrs_to_str(raw: object) -> str | None:
+    if raw is None:
+        return None
+    if isinstance(raw, dict):
+        parts = [f"{k}={v}" for k, v in raw.items() if v is not None]
+        return ";".join(parts) if parts else None
+    text = str(raw).strip()
+    return text or None
+
+
 @dataclass(frozen=True)
 class Channel:
     id: str
@@ -40,16 +49,19 @@ class Channel:
     referer: str | None = None
     starover: str | None = None
     attributes: str | None = None
+    streamtype: str | None = None
     international: bool = False
 
     @property
     def ambit(self) -> str:
-        # Primer grupo si viene compuesto (p.ej. "Infantiles;Galicia")
         return (self.group or "Otros").split(";")[0].strip() or "Otros"
 
     @property
     def via_streamlink(self) -> bool:
         u = self.url.lower()
+        st = (self.streamtype or "").lower()
+        if st in {"stream11", "youtube"}:
+            return True
         return "atresplayer.com" in u or "youtube.com" in u or "youtu.be" in u
 
     @property
@@ -59,22 +71,27 @@ class Channel:
             return False
         if ".m3u8" in u or u.endswith(".mpd") or u.endswith(".mp4"):
             return True
-        # La APK marca RTVE y similares con starover=stream y URL m3u8 directa.
         if self.starover == "stream" and ("m3u8" in u or "mpd" in u or "rtve" in u):
             return True
         return False
 
     @property
-    def needs_webview(self) -> bool:
-        """Mediaset Infinity: la APK usa navegador embebido (browser=ctv), no m3u8 abierto."""
+    def is_mediaset(self) -> bool:
+        st = (self.streamtype or "").lower()
+        if st == "stream10":
+            return True
         attrs = (self.attributes or "").lower()
         u = self.url.lower()
         return "browser=ctv" in attrs or "mediasetinfinity.es" in u or "mitele.es" in u
 
+    # Compat con código previo
+    @property
+    def needs_webview(self) -> bool:
+        return self.is_mediaset
+
     @property
     def playable(self) -> bool:
-        """Directo o Atresplayer (mpv). Mediaset cuenta como abrible vía Edge app."""
-        if self.needs_webview:
+        if self.is_mediaset:
             return True
         if self.via_streamlink:
             return True
@@ -87,8 +104,8 @@ class Channel:
             marks.append("Atresplayer")
         elif self.via_streamlink:
             marks.append("Streamlink")
-        if self.needs_webview:
-            marks.append("Mediaset HLS")
+        if self.is_mediaset:
+            marks.append("Mediaset")
         elif not self.is_direct_stream and not self.via_streamlink:
             marks.append("no disponible")
         suffix = f" · {' · '.join(marks)}" if marks else ""
@@ -96,7 +113,7 @@ class Channel:
 
     @property
     def format(self) -> str:
-        if self.needs_webview:
+        if self.is_mediaset:
             return "hls"
         if self.via_streamlink and "atresplayer" in self.url.lower():
             return "atres"
@@ -147,8 +164,8 @@ def _read_json_cache(path: Path) -> dict | None:
 
 
 def fetch_catalog(force_refresh: bool = False) -> dict:
-    cache = _cache_dir() / "tdtspain_canalesv1.json"
-    version_cache = _cache_dir() / "tdtspain_versionv1.json"
+    cache = _cache_dir() / "tdtspain_canalesv2.json"
+    version_cache = _cache_dir() / "tdtspain_versionv2.json"
 
     if not force_refresh:
         cached = _read_json_cache(cache)
@@ -188,6 +205,10 @@ def load_channels(
         url = (item.get("url") or "").strip()
         if not url:
             continue
+        headers = item.get("headers") or {}
+        referer = item.get("referer")
+        if not referer and isinstance(headers, dict):
+            referer = headers.get("Referer") or headers.get("referer")
         channel = Channel(
             id=item.get("id") or item.get("name") or url,
             name=item.get("name") or "Sin nombre",
@@ -195,16 +216,18 @@ def load_channels(
             url=url,
             logo=item.get("logocolor") or item.get("logo"),
             epg_id=item.get("epgid"),
-            referer=item.get("referer") or None,
+            referer=referer or None,
             starover=item.get("starover") or None,
-            attributes=item.get("atributtes") or item.get("attributes") or None,
+            attributes=_attrs_to_str(
+                item.get("atributtes") or item.get("attributes")
+            ),
+            streamtype=(item.get("streamtype") or item.get("streamType") or None),
             international=str(item.get("internacional") or "").lower() == "true",
         )
         if not include_unplayable and not channel.playable:
             continue
         channels.append(channel)
 
-    # El JSON de TDT Spain ya viene ordenado (Nacionales primero).
     return channels
 
 

@@ -43,19 +43,6 @@ def data_dir() -> Path:
     return base
 
 
-def vendor_mpv() -> Path | None:
-    candidates = (
-        app_dir() / "player" / "mpv.exe",
-        app_dir() / "_internal" / "player" / "mpv.exe",
-        resource_dir() / "player" / "mpv.exe",
-        app_dir() / "mpv" / "mpv.exe",
-    )
-    for path in candidates:
-        if path.is_file():
-            return path
-    return None
-
-
 def vendor_ffmpeg() -> Path | None:
     candidates = (
         app_dir() / "player" / "ffmpeg.exe",

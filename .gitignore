@@ -13,7 +13,10 @@ _apk_extract/
 player/mpv.exe
 player/*.dll
 player/*.exe
+player/vlc/
 *.zip
+_tmp_*.json
+scripts/_dai_probe.py
 .DS_Store
 Thumbs.db
 .idea/
