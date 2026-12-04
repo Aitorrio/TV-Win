@@ -721,37 +721,6 @@ class StreamPlayer:
         self._play_streamlink_piped(channel)
         self._start_watchdog(channel, mode="atres")
 
-    def _drm_geometry(self) -> tuple[int, int, int, int, bool]:
-        """x, y, w, h, fullscreen para la ventana WebView2."""
-        monitors = list_monitors()
-        if self.options.projection and monitors:
-            idx = max(0, min(self.options.monitor_index, len(monitors) - 1))
-            mon = monitors[idx]
-            return mon.left, mon.top, mon.width, mon.height, True
-
-        def read_win() -> tuple[int, int, int, int, bool]:
-            win = self._window
-            if win is None or not win.winfo_exists():
-                raise RuntimeError("no window")
-            win.update_idletasks()
-            return (
-                int(win.winfo_rootx()),
-                int(win.winfo_rooty()),
-                max(640, int(win.winfo_width())),
-                max(360, int(win.winfo_height())),
-                bool(getattr(win, "_fullscreen", False) or self.options.fullscreen),
-            )
-
-        try:
-            return self._on_ui(read_win, timeout=5.0)
-        except Exception:  # noqa: BLE001
-            primary = next((m for m in monitors if m.primary), monitors[0])
-            w = int(primary.width * 0.8)
-            h = int(primary.height * 0.8)
-            x = primary.left + (primary.width - w) // 2
-            y = primary.top + (primary.height - h) // 2
-            return x, y, w, h, bool(self.options.fullscreen)
-
     def _play_mediaset(self, channel: Channel) -> None:
         from .mediaset import MediasetError, resolve_stream
 
@@ -765,22 +734,23 @@ class StreamPlayer:
         except MediasetError as exc:
             raise PlayerError(str(exc)) from exc
 
-        # Path APK c91: lineal CTV + Widevine (anuncios TDT de cadena).
+        # Path APK c91: lineal CTV + Widevine embebido en VideoWindow (como VLC).
         if stream.needs_drm:
-            self._layout_window(channel.name)
-            x, y, w, h, fs = self._drm_geometry()
+            win = self._layout_window(channel.name)
 
-            def hide_vlc_surface() -> None:
+            def prepare_surface() -> Any:
                 if self._engine is not None:
                     self._engine.stop()
-                if self._window is not None and self._window.winfo_exists():
-                    # La ventana Tk queda detrás; el vídeo DRM va en WebView2.
-                    self._window.withdraw()
+                win.deiconify()
+                win.hide_slate()
+                win.lift()
+                win.update_idletasks()
+                return win.panel
 
             try:
-                self._on_ui(hide_vlc_surface, timeout=5.0)
+                panel = self._on_ui(prepare_surface, timeout=5.0)
             except Exception:  # noqa: BLE001
-                hide_vlc_surface()
+                panel = prepare_surface()
 
             cfg = DrmPlayConfig(
                 manifest=stream.manifest,
@@ -790,14 +760,14 @@ class StreamPlayer:
                 max_height=self._quality_height(),
                 buffer_ms=int(self.options.buffer_ms or 10000),
                 rebuffer_ms=int(self.options.rebuffer_ms or 5000),
-                x=x,
-                y=y,
-                width=w,
-                height=h,
-                fullscreen=fs,
             )
             try:
-                self._drm.start(stream, cfg)
+                self._drm.start(
+                    stream,
+                    cfg,
+                    panel=panel,
+                    on_ui=lambda fn: self._on_ui(fn, timeout=20.0),
+                )
             except Exception as exc:  # noqa: BLE001
                 raise PlayerError(
                     f"No se pudo abrir el reproductor DRM Mediaset: {exc}"
@@ -810,6 +780,7 @@ class StreamPlayer:
             return
 
         # Fallback SSAI (cortinilla Google posible).
+        self._drm.stop()
         self._using_drm = False
         patched = Channel(
             id=channel.id,
@@ -908,6 +879,10 @@ class StreamPlayer:
 
     def destroy(self) -> None:
         self.stop()
+        try:
+            self._drm.stop(kill=True)
+        except Exception:  # noqa: BLE001
+            pass
 
         def kill_window() -> None:
             if self._window is not None:
