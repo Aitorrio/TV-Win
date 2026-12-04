@@ -683,18 +683,18 @@ class StreamPlayer:
             streamtype=channel.streamtype,
             international=channel.international,
         )
-        # Master SSAI completo (NO elegir variante): si saltamos al media playlist
-        # se rompe el timeline DAI → publi de internet + micro-retrocesos de audio.
-        # Calidad: adaptive-logic=highest en libVLC sobre el master.
+        # Master SSAI + perfil móvil (mediaset.py). No elegir variante HLS.
         self._play_url(
             patched,
             stream.manifest,
             referer=patched.referer,
             pick_quality=False,
             extra_options=[
+                f":http-user-agent=Mozilla/5.0 (Linux; Android 13; Pixel 6) "
+                f"AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 "
+                f"Mobile Safari/537.36",
                 ":network-caching=2800",
                 ":live-caching=2800",
-                # Evita “comcomprobó” por resync agresivo en discontinuidades DAI
                 ":clock-synchro=1",
                 ":clock-jitter=500",
                 ":avcodec-hw=none",
