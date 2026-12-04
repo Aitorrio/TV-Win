@@ -27,9 +27,13 @@ La app puede comprobar y aplicar actualizaciones sola (Ajustes → canal Estable
 |------|----------|------|
 | HLS directo | La 1, La 2, TRECE | libVLC |
 | Atresmedia | Antena 3, laSexta, Neox… | Streamlink → DASH en libVLC (reconexión automática) |
-| Mediaset | Cuatro, Telecinco, FDF… | stream10 / DAI desktop → HLS SSAI (anuncios de la cadena) |
+| Mediaset | Cuatro, Telecinco, FDF… | stream10 OTT lineal CTV + Widevine (publi TDT de cadena; ver [docs](docs/mediaset-ott-drm.md)) |
 
 Algunos canales pueden exigir IP en España (GEO).
+
+Documentación técnica (para no romper paths delicados):
+
+- [Mediaset OTT + Widevine](docs/mediaset-ott-drm.md) — path APK, por qué no SSAI, embed WebView2, checklist de regresión
 
 ## Controles
 
