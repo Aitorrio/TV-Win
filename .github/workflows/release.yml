@@ -77,7 +77,10 @@ jobs:
             --hidden-import PIL._tkinter_finder `
             --hidden-import truststore `
             --hidden-import vlc `
+            --hidden-import webview `
+            --hidden-import tvwin.mediaset_drm `
             --collect-all truststore `
+            --collect-all webview `
             main.py
           New-Item -ItemType Directory -Force -Path "dist/TV-Win/player" | Out-Null
           Copy-Item "player/ffmpeg.exe" "dist/TV-Win/player/ffmpeg.exe" -Force
@@ -148,7 +151,8 @@ jobs:
 
             - Reproductor propio con **libVLC** (sin mpv externo)
             - Modo **proyección** multi-monitor
-            - Mediaset vía catálogo v2 / stream10 (DAI desktop, anuncios de cadena)
+            - Mediaset vía stream10 OTT lineal CTV + Widevine (anuncios TDT de cadena; sin cortinilla Google)
+            - Ajustes de **calidad** y **buffer** (como TDTSpain)
             - Atresplayer: Streamlink + ffmpeg → libVLC
             - TLS con certificados de Windows (antivirus / proxy)
             - Favoritos, zapping, logos y bandeja

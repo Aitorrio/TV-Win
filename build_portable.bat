@@ -26,7 +26,10 @@ python -m PyInstaller ^
   --hidden-import PIL._tkinter_finder ^
   --hidden-import truststore ^
   --hidden-import vlc ^
+  --hidden-import webview ^
+  --hidden-import tvwin.mediaset_drm ^
   --collect-all truststore ^
+  --collect-all webview ^
   main.py
 if errorlevel 1 exit /b 1
 

@@ -1,9 +1,17 @@
+import sys
+
 from tvwin.sslutil import configure_system_trust
 
 # Antes de cualquier HTTPS: confiar en CAs de Windows (antivirus / proxy).
 configure_system_trust()
 
-from tvwin.app import main
-
 if __name__ == "__main__":
+    # Host DRM Mediaset (proceso hijo desde el .exe portable).
+    if len(sys.argv) >= 3 and sys.argv[1] == "--mediaset-drm":
+        from tvwin.mediaset_drm import main as drm_main
+
+        raise SystemExit(drm_main(sys.argv[2:]))
+
+    from tvwin.app import main
+
     main()

@@ -17,6 +17,7 @@ from typing import Any, Callable, Iterator
 from .channels import Channel
 from .hlsutil import pick_hls_variant
 from .mediaset import DaiSessionKeeper
+from .mediaset_drm import DrmPlayConfig, MediasetDrmSession
 from .paths import vendor_ffmpeg
 from .video_window import MonitorInfo, VideoWindow, list_monitors
 from .vlc_player import VlcEngine
@@ -71,6 +72,11 @@ class PlayerOptions:
     monitor_index: int = 0
     slate_color: str = "#000000"
     show_slate_logo: bool = True
+    # Como TDTSpain: calidad máxima y buffers (ms).
+    video_quality: str = "auto"  # auto|1080|720|480|360
+    buffer_ms: int = 10000
+    rebuffer_ms: int = 5000
+    min_buffer_ms: int = 10000
 
 
 class _TsRelay:
@@ -184,10 +190,15 @@ class StreamPlayer:
         self._want_live = False
         self._watch_mode: str | None = None  # "atres" | "mediaset" | None
         self._dai_keeper = DaiSessionKeeper()
+        self._drm = MediasetDrmSession()
+        self._using_drm = False
         self._switching = False
 
         try:
-            self._engine = VlcEngine()
+            self._engine = VlcEngine(
+                network_caching_ms=self.options.buffer_ms,
+                live_caching_ms=self.options.buffer_ms,
+            )
         except FileNotFoundError as exc:
             raise PlayerError(str(exc)) from exc
         except Exception as exc:  # noqa: BLE001
@@ -312,6 +323,8 @@ class StreamPlayer:
         self._watch_mode = None
         self._watch_stop.set()
         self._dai_keeper.stop()
+        self._drm.stop()
+        self._using_drm = False
         self._relay_stop.set()
         fd = self._stream_fd
         self._stream_fd = None
@@ -335,6 +348,7 @@ class StreamPlayer:
             if self._window is not None:
                 try:
                     if self._window.winfo_exists():
+                        self._window.deiconify()
                         self._window.show_slate()
                 except Exception:  # noqa: BLE001
                     pass
@@ -343,6 +357,21 @@ class StreamPlayer:
             self._on_ui(slate, timeout=3.0)
         except Exception:  # noqa: BLE001
             slate()
+
+    def _quality_height(self) -> int:
+        raw = (self.options.video_quality or "auto").strip().lower()
+        if raw in {"1080", "720", "480", "360"}:
+            return int(raw)
+        return 0
+
+    def _buffer_opts(self) -> list[str]:
+        cache = max(1500, int(self.options.buffer_ms or 10000))
+        return [
+            f":network-caching={cache}",
+            f":live-caching={cache}",
+            ":clock-synchro=0",
+            ":clock-jitter=0",
+        ]
 
     def _bind_video_soon(self) -> None:
         """Rebind HWND + activar pista de vídeo tras el arranque (audio-only negro)."""
@@ -385,21 +414,26 @@ class StreamPlayer:
                 pass
 
         play_url = media_url
+        prefer = self._quality_height() or 720
         if pick_quality and ".m3u8" in media_url.lower():
             play_url = pick_hls_variant(
                 media_url,
-                prefer_height=720,
-                min_height=480,
+                prefer_height=prefer,
+                min_height=360 if prefer and prefer <= 480 else 480,
                 user_agent=_DEFAULT_UA,
                 referer=referer,
             )
+
+        opts = list(self._buffer_opts())
+        if extra_options:
+            opts.extend(extra_options)
 
         self._engine.play_url(
             play_url,
             title=f"TV-Win · {channel.name}",
             user_agent=_DEFAULT_UA,
             referer=referer,
-            extra_options=extra_options,
+            extra_options=opts,
             recreate=True,
         )
         self._bind_video_soon()
@@ -604,6 +638,32 @@ class StreamPlayer:
                 if self._engine is None:
                     return
 
+                # OTT DRM: vigilar el proceso WebView2, no libVLC.
+                if mode == "mediaset" and self._using_drm:
+                    if self._drm.active:
+                        bad = 0
+                        continue
+                    bad += 1
+                    if bad < need:
+                        continue
+                    if not self._reconnect_lock.acquire(blocking=False):
+                        return
+                    try:
+                        if stop.is_set() or not self._want_live:
+                            return
+                        if self._last_channel is not channel:
+                            return
+                        self._open_channel(channel)
+                    except Exception:  # noqa: BLE001
+                        bad = 0
+                        time.sleep(2.0)
+                    finally:
+                        try:
+                            self._reconnect_lock.release()
+                        except RuntimeError:
+                            pass
+                    continue
+
                 state = self._engine.get_state()
                 State = self._engine.State
                 feed_dead = False
@@ -616,7 +676,6 @@ class StreamPlayer:
 
                 if mode == "mediaset":
                     # Buffering/Stopped son normales en DAI; Ended largo = stream muerto.
-                    # No reconectar en pausas publicitarias (Playing con slate).
                     trouble = state in (State.Error, State.Ended) or feed_dead
                 else:
                     trouble = feed_dead or state in (
@@ -662,14 +721,96 @@ class StreamPlayer:
         self._play_streamlink_piped(channel)
         self._start_watchdog(channel, mode="atres")
 
+    def _drm_geometry(self) -> tuple[int, int, int, int, bool]:
+        """x, y, w, h, fullscreen para la ventana WebView2."""
+        monitors = list_monitors()
+        if self.options.projection and monitors:
+            idx = max(0, min(self.options.monitor_index, len(monitors) - 1))
+            mon = monitors[idx]
+            return mon.left, mon.top, mon.width, mon.height, True
+
+        def read_win() -> tuple[int, int, int, int, bool]:
+            win = self._window
+            if win is None or not win.winfo_exists():
+                raise RuntimeError("no window")
+            win.update_idletasks()
+            return (
+                int(win.winfo_rootx()),
+                int(win.winfo_rooty()),
+                max(640, int(win.winfo_width())),
+                max(360, int(win.winfo_height())),
+                bool(getattr(win, "_fullscreen", False) or self.options.fullscreen),
+            )
+
+        try:
+            return self._on_ui(read_win, timeout=5.0)
+        except Exception:  # noqa: BLE001
+            primary = next((m for m in monitors if m.primary), monitors[0])
+            w = int(primary.width * 0.8)
+            h = int(primary.height * 0.8)
+            x = primary.left + (primary.width - w) // 2
+            y = primary.top + (primary.height - h) // 2
+            return x, y, w, h, bool(self.options.fullscreen)
+
     def _play_mediaset(self, channel: Channel) -> None:
         from .mediaset import MediasetError, resolve_stream
 
         try:
-            stream = resolve_stream(channel.url, name=channel.name)
+            stream = resolve_stream(
+                channel.url,
+                name=channel.name,
+                attributes=channel.attributes,
+                prefer_ott=True,
+            )
         except MediasetError as exc:
             raise PlayerError(str(exc)) from exc
 
+        # Path APK c91: lineal CTV + Widevine (anuncios TDT de cadena).
+        if stream.needs_drm:
+            self._layout_window(channel.name)
+            x, y, w, h, fs = self._drm_geometry()
+
+            def hide_vlc_surface() -> None:
+                if self._engine is not None:
+                    self._engine.stop()
+                if self._window is not None and self._window.winfo_exists():
+                    # La ventana Tk queda detrás; el vídeo DRM va en WebView2.
+                    self._window.withdraw()
+
+            try:
+                self._on_ui(hide_vlc_surface, timeout=5.0)
+            except Exception:  # noqa: BLE001
+                hide_vlc_surface()
+
+            cfg = DrmPlayConfig(
+                manifest=stream.manifest,
+                license_url=stream.license_url or "",
+                basic_auth=stream.basic_auth or "",
+                title=f"TV-Win · {channel.name}",
+                max_height=self._quality_height(),
+                buffer_ms=int(self.options.buffer_ms or 10000),
+                rebuffer_ms=int(self.options.rebuffer_ms or 5000),
+                x=x,
+                y=y,
+                width=w,
+                height=h,
+                fullscreen=fs,
+            )
+            try:
+                self._drm.start(stream, cfg)
+            except Exception as exc:  # noqa: BLE001
+                raise PlayerError(
+                    f"No se pudo abrir el reproductor DRM Mediaset: {exc}"
+                ) from exc
+            self._using_drm = True
+            self._last_channel = channel
+            self._last_media_url = stream.manifest
+            self._piped = False
+            self._start_watchdog(channel, mode="mediaset")
+            return
+
+        # Fallback SSAI (cortinilla Google posible).
+        self._using_drm = False
         patched = Channel(
             id=channel.id,
             name=channel.name,
@@ -683,26 +824,14 @@ class StreamPlayer:
             streamtype=channel.streamtype,
             international=channel.international,
         )
-        # Master SSAI + perfil móvil. ABR por ancho de banda (no highest).
-        # Sin forzar clock-synchro=1 (provoca sílabas repetidas).
         self._play_url(
             patched,
             stream.manifest,
             referer=patched.referer,
             pick_quality=False,
-            extra_options=[
-                f":http-user-agent=Mozilla/5.0 (Linux; Android 13; Pixel 6) "
-                f"AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 "
-                f"Mobile Safari/537.36",
-                ":network-caching=3500",
-                ":live-caching=3500",
-                ":clock-synchro=0",
-                ":clock-jitter=0",
-                ":avcodec-hw=none",
-            ],
+            extra_options=[":avcodec-hw=none"],
         )
         self._dai_keeper.start(stream)
-        # Watchdog tolerante: no recrear sesión en cortes SSAI.
         self._start_watchdog(channel, mode="mediaset")
 
     def _open_channel(self, channel: Channel) -> None:

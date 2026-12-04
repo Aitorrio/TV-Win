@@ -33,6 +33,10 @@ DEFAULT_PREFS: dict[str, Any] = {
     "projection_monitor": 0,
     "slate_color": "#000000",
     "show_slate_logo": True,
+    # Como TDTSpain (minbufferms / calidad).
+    "video_quality": "auto",
+    "buffer_ms": 10000,
+    "rebuffer_ms": 5000,
 }
 
 
@@ -347,6 +351,17 @@ class TVWinApp(tk.Tk):
     # --- bootstrap / prefs ------------------------------------------------------
 
     def _player_options(self) -> PlayerOptions:
+        try:
+            buffer_ms = int(self._prefs.get("buffer_ms") or 10000)
+        except (TypeError, ValueError):
+            buffer_ms = 10000
+        try:
+            rebuffer_ms = int(self._prefs.get("rebuffer_ms") or 5000)
+        except (TypeError, ValueError):
+            rebuffer_ms = 5000
+        quality = str(self._prefs.get("video_quality") or "auto").strip().lower()
+        if quality not in {"auto", "1080", "720", "480", "360"}:
+            quality = "auto"
         return PlayerOptions(
             geometry=str(self._prefs.get("geometry_mpv") or "80%"),
             fullscreen=bool(self._prefs.get("start_fullscreen", False)),
@@ -354,6 +369,10 @@ class TVWinApp(tk.Tk):
             monitor_index=int(self._prefs.get("projection_monitor") or 0),
             slate_color=str(self._prefs.get("slate_color") or "#000000"),
             show_slate_logo=bool(self._prefs.get("show_slate_logo", True)),
+            video_quality=quality,
+            buffer_ms=max(2000, min(30000, buffer_ms)),
+            rebuffer_ms=max(1000, min(15000, rebuffer_ms)),
+            min_buffer_ms=max(2000, min(30000, buffer_ms)),
         )
 
     def _persist_prefs(self) -> None:
@@ -444,6 +463,17 @@ class TVWinApp(tk.Tk):
         channel_raw = str(self._prefs.get("update_channel") or "stable")
         channel_label = "Beta" if channel_raw == "beta" else "Estable"
         channel_var = tk.StringVar(value=channel_label)
+        quality_raw = str(self._prefs.get("video_quality") or "auto").lower()
+        quality_labels = {
+            "auto": "Automática",
+            "1080": "1080p",
+            "720": "720p",
+            "480": "480p",
+            "360": "360p",
+        }
+        quality_var = tk.StringVar(value=quality_labels.get(quality_raw, "Automática"))
+        buffer_var = tk.StringVar(value=str(int(self._prefs.get("buffer_ms") or 10000)))
+        rebuffer_var = tk.StringVar(value=str(int(self._prefs.get("rebuffer_ms") or 5000)))
 
         monitors = list_monitors()
         mon_labels = [m.label for m in monitors] or ["principal"]
@@ -462,6 +492,40 @@ class TVWinApp(tk.Tk):
             width=10,
         )
         geo.pack(side=tk.RIGHT)
+
+        row_q = ttk.Frame(frame)
+        row_q.pack(fill=tk.X, pady=4)
+        ttk.Label(row_q, text="Calidad de vídeo").pack(side=tk.LEFT)
+        quality = ttk.Combobox(
+            row_q,
+            textvariable=quality_var,
+            values=list(quality_labels.values()),
+            state="readonly",
+            width=12,
+        )
+        quality.pack(side=tk.RIGHT)
+
+        row_buf = ttk.Frame(frame)
+        row_buf.pack(fill=tk.X, pady=4)
+        ttk.Label(row_buf, text="Buffer (ms)").pack(side=tk.LEFT)
+        buffer = ttk.Combobox(
+            row_buf,
+            textvariable=buffer_var,
+            values=["3000", "5000", "8000", "10000", "15000", "20000"],
+            width=12,
+        )
+        buffer.pack(side=tk.RIGHT)
+
+        row_reb = ttk.Frame(frame)
+        row_reb.pack(fill=tk.X, pady=4)
+        ttk.Label(row_reb, text="Rebuffer (ms)").pack(side=tk.LEFT)
+        rebuffer = ttk.Combobox(
+            row_reb,
+            textvariable=rebuffer_var,
+            values=["1500", "3000", "5000", "8000"],
+            width=12,
+        )
+        rebuffer.pack(side=tk.RIGHT)
 
         row2 = ttk.Frame(frame)
         row2.pack(fill=tk.X, pady=8)
@@ -520,6 +584,17 @@ class TVWinApp(tk.Tk):
             self._prefs["update_channel"] = (
                 "beta" if channel_var.get().strip().lower().startswith("beta") else "stable"
             )
+            q_label = quality_var.get().strip()
+            q_map = {v: k for k, v in quality_labels.items()}
+            self._prefs["video_quality"] = q_map.get(q_label, "auto")
+            try:
+                self._prefs["buffer_ms"] = max(2000, min(30000, int(buffer_var.get())))
+            except ValueError:
+                self._prefs["buffer_ms"] = 10000
+            try:
+                self._prefs["rebuffer_ms"] = max(1000, min(15000, int(rebuffer_var.get())))
+            except ValueError:
+                self._prefs["rebuffer_ms"] = 5000
             _save_prefs(self._prefs)
             if self._player is not None:
                 self._player.options = self._player_options()

@@ -14,19 +14,26 @@ _DEFAULT_UA = (
 
 
 class VlcEngine:
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        network_caching_ms: int = 2500,
+        live_caching_ms: int = 2500,
+    ) -> None:
         prepare_vlc_env()
         import vlc  # noqa: WPS433 — import tras PATH
 
         self._vlc = vlc
+        self._default_cache = max(1000, int(network_caching_ms))
+        self._default_live_cache = max(1000, int(live_caching_ms))
         # bandwidth (no highest): evita cortes cuando baja la red.
         # clock-synchro=0: menos “ebabajador” / micro-retrocesos en live.
         self._instance = vlc.Instance(
             "--intf",
             "dummy",
             "--no-video-title-show",
-            "--network-caching=2500",
-            "--live-caching=2500",
+            f"--network-caching={self._default_cache}",
+            f"--live-caching={self._default_live_cache}",
             "--file-caching=1000",
             "--clock-jitter=0",
             "--clock-synchro=0",
@@ -92,8 +99,8 @@ class VlcEngine:
         opts: list[str] = [
             f":http-user-agent={user_agent}",
             ":no-video-title-show",
-            ":network-caching=2500",
-            ":live-caching=2500",
+            f":network-caching={self._default_cache}",
+            f":live-caching={self._default_live_cache}",
             ":clock-jitter=0",
             ":clock-synchro=0",
         ]
