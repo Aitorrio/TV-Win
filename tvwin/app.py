@@ -852,7 +852,8 @@ class TVWinApp(tk.Tk):
     def _toggle_fullscreen(self) -> None:
         if self._player is None:
             return
-        # Preferencia por defecto si aún no hay ventana de vídeo.
+        # Sin reproducción: F11 solo cambia la preferencia "iniciar en pantalla completa".
+        # No toca el monitor de proyección.
         if not self._player.is_running() and self._current is None:
             self._prefs["start_fullscreen"] = not bool(self._prefs.get("start_fullscreen"))
             self._player.options.fullscreen = bool(self._prefs["start_fullscreen"])
@@ -860,10 +861,13 @@ class TVWinApp(tk.Tk):
             state = "sí" if self._prefs["start_fullscreen"] else "no"
             self.status_var.set(f"Pantalla completa al reproducir: {state}")
             return
+        # Con vídeo: FS en el monitor donde está la ventana (modo ventana).
+        # No persiste en start_fullscreen ni usa el monitor de proyección.
+        if bool(self._prefs.get("projection")):
+            self.status_var.set("Modo proyección activo: F11 no cambia de monitor")
+            return
         enabled = self._player.toggle_fullscreen()
-        self._prefs["start_fullscreen"] = enabled
         self._player.options.fullscreen = enabled
-        self._persist_prefs()
         self.status_var.set("Pantalla completa" if enabled else "Ventana")
 
     def _zap(self, delta: int) -> None:

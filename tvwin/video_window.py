@@ -87,6 +87,15 @@ def list_monitors() -> list[MonitorInfo]:
     return monitors
 
 
+def monitor_at(x: int, y: int, monitors: list[MonitorInfo] | None = None) -> MonitorInfo:
+    """Monitor que contiene el punto (coordenadas virtuales de escritorio)."""
+    mons = monitors if monitors is not None else list_monitors()
+    for mon in mons:
+        if mon.left <= x < mon.left + mon.width and mon.top <= y < mon.top + mon.height:
+            return mon
+    return next((m for m in mons if m.primary), mons[0])
+
+
 def os_name_is_not_windows() -> bool:
     import os
 
@@ -177,9 +186,15 @@ class VideoWindow(tk.Toplevel):
     def place_windowed(self, geometry: str = "80%") -> None:
         self.set_fullscreen(False)
         self.deiconify()
-        # geometry tipo "80%" → escala respecto al monitor principal
         monitors = list_monitors()
-        primary = next((m for m in monitors if m.primary), monitors[0])
+        # Si la ventana ya está en un monitor, conservar ese; si no, el principal.
+        try:
+            self.update_idletasks()
+            cx = int(self.winfo_rootx()) + max(1, int(self.winfo_width())) // 2
+            cy = int(self.winfo_rooty()) + max(1, int(self.winfo_height())) // 2
+            target = monitor_at(cx, cy, monitors)
+        except tk.TclError:
+            target = next((m for m in monitors if m.primary), monitors[0])
         pct = 80
         raw = (geometry or "80%").strip()
         if raw.endswith("%"):
@@ -187,25 +202,68 @@ class VideoWindow(tk.Toplevel):
                 pct = max(40, min(100, int(raw[:-1])))
             except ValueError:
                 pct = 80
-            w = int(primary.width * pct / 100)
-            h = int(primary.height * pct / 100)
+            w = int(target.width * pct / 100)
+            h = int(target.height * pct / 100)
         else:
             w, h = 960, 540
-        x = primary.left + max(0, (primary.width - w) // 2)
-        y = primary.top + max(0, (primary.height - h) // 2)
+        x = target.left + max(0, (target.width - w) // 2)
+        y = target.top + max(0, (target.height - h) // 2)
         self._geometry_normal = f"{w}x{h}+{x}+{y}"
         self.geometry(self._geometry_normal)
 
-    def set_fullscreen(self, enabled: bool) -> None:
-        self._fullscreen = enabled
+    def current_monitor(self) -> MonitorInfo:
+        """Monitor donde está ahora el centro de la ventana de vídeo."""
+        monitors = list_monitors()
         try:
-            self.attributes("-fullscreen", bool(enabled))
+            self.update_idletasks()
+            cx = int(self.winfo_rootx()) + max(1, int(self.winfo_width())) // 2
+            cy = int(self.winfo_rooty()) + max(1, int(self.winfo_height())) // 2
+            return monitor_at(cx, cy, monitors)
         except tk.TclError:
-            if enabled:
+            return next((m for m in monitors if m.primary), monitors[0])
+
+    def set_fullscreen(self, enabled: bool) -> None:
+        """Pantalla completa en el monitor actual (no salta al de proyección)."""
+        if enabled == self._fullscreen and enabled:
+            return
+        if enabled:
+            # Guardar geometría ventana antes de FS.
+            if not self._fullscreen:
+                try:
+                    self.update_idletasks()
+                    self._geometry_normal = (
+                        f"{max(480, int(self.winfo_width()))}x"
+                        f"{max(270, int(self.winfo_height()))}+"
+                        f"{int(self.winfo_rootx())}+{int(self.winfo_rooty())}"
+                    )
+                except tk.TclError:
+                    pass
+            mon = self.current_monitor()
+            # Anclar al monitor actual ANTES de -fullscreen: en Windows multi-monitor
+            # Tk suele mandar FS al principal si no está ya en el destino.
+            try:
+                self.attributes("-fullscreen", False)
+            except tk.TclError:
+                pass
+            self.geometry(f"{mon.width}x{mon.height}+{mon.left}+{mon.top}")
+            self.update_idletasks()
+            self._fullscreen = True
+            try:
+                self.attributes("-fullscreen", True)
+            except tk.TclError:
                 self.state("zoomed")
-            else:
+            return
+
+        self._fullscreen = False
+        try:
+            self.attributes("-fullscreen", False)
+        except tk.TclError:
+            try:
                 self.state("normal")
-                self.geometry(self._geometry_normal)
+            except tk.TclError:
+                pass
+        self.geometry(self._geometry_normal)
+        self.update_idletasks()
 
     def toggle_fullscreen(self) -> bool:
         self.set_fullscreen(not self._fullscreen)
