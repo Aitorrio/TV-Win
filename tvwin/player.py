@@ -683,19 +683,25 @@ class StreamPlayer:
             streamtype=channel.streamtype,
             international=channel.international,
         )
-        # HLS SSAI: caché moderada (alta provoca saltos/eco) + variante ~720p.
+        # Master SSAI completo (NO elegir variante): si saltamos al media playlist
+        # se rompe el timeline DAI → publi de internet + micro-retrocesos de audio.
+        # Calidad: adaptive-logic=highest en libVLC sobre el master.
         self._play_url(
             patched,
             stream.manifest,
             referer=patched.referer,
-            pick_quality=True,
+            pick_quality=False,
             extra_options=[
-                ":network-caching=2000",
-                ":live-caching=2000",
+                ":network-caching=2800",
+                ":live-caching=2800",
+                # Evita “comcomprobó” por resync agresivo en discontinuidades DAI
+                ":clock-synchro=1",
+                ":clock-jitter=500",
+                ":avcodec-hw=none",
             ],
         )
         self._dai_keeper.start(stream)
-        # Watchdog tolerante: no recrear sesión en cortes SSAI (slate Google).
+        # Watchdog tolerante: no recrear sesión en cortes SSAI.
         self._start_watchdog(channel, mode="mediaset")
 
     def _open_channel(self, channel: Channel) -> None:
