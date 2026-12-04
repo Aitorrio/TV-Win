@@ -19,15 +19,17 @@ class VlcEngine:
         import vlc  # noqa: WPS433 — import tras PATH
 
         self._vlc = vlc
+        # Caché viva moderada: mucha caché en live provoca saltos / “eco” al recuperar.
         self._instance = vlc.Instance(
             "--intf",
             "dummy",
             "--no-video-title-show",
-            "--network-caching=4000",
-            "--live-caching=4000",
-            "--file-caching=1500",
+            "--network-caching=1800",
+            "--live-caching=1800",
+            "--file-caching=1000",
             "--clock-jitter=0",
             "--clock-synchro=0",
+            "--adaptive-logic=highest",
             "--avcodec-hw=any",
             "--quiet",
         )
@@ -35,6 +37,7 @@ class VlcEngine:
             raise RuntimeError("No se pudo crear instancia VLC")
         self._player = self._instance.media_player_new()
         self._media: Any = None
+        self._hwnd: int | None = None
 
     @property
     def raw_player(self) -> Any:
@@ -51,13 +54,29 @@ class VlcEngine:
             return None
 
     def set_hwnd(self, hwnd: int) -> None:
+        self._hwnd = int(hwnd)
         set_hwnd = getattr(self._player, "set_hwnd", None)
         if callable(set_hwnd):
-            set_hwnd(hwnd)
+            set_hwnd(self._hwnd)
             return
         set_xwindow = getattr(self._player, "set_xwindow", None)
         if callable(set_xwindow):
-            set_xwindow(hwnd)
+            set_xwindow(self._hwnd)
+
+    def _recreate_player(self) -> None:
+        """Nuevo MediaPlayer: evita vídeo negro / vout roto al cambiar de canal."""
+        try:
+            self._player.stop()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self._player.release()
+        except Exception:  # noqa: BLE001
+            pass
+        self._player = self._instance.media_player_new()
+        self._media = None
+        if self._hwnd is not None:
+            self.set_hwnd(self._hwnd)
 
     def play_url(
         self,
@@ -67,12 +86,13 @@ class VlcEngine:
         user_agent: str = _DEFAULT_UA,
         referer: str | None = None,
         extra_options: list[str] | None = None,
+        recreate: bool = True,
     ) -> None:
         opts: list[str] = [
             f":http-user-agent={user_agent}",
             ":no-video-title-show",
-            ":network-caching=4000",
-            ":live-caching=4000",
+            ":network-caching=1800",
+            ":live-caching=1800",
             ":clock-jitter=0",
             ":clock-synchro=0",
         ]
@@ -82,11 +102,13 @@ class VlcEngine:
         if extra_options:
             opts.extend(extra_options)
 
-        # Parar medio anterior sin destruir el HWND embebido
-        try:
-            self._player.stop()
-        except Exception:  # noqa: BLE001
-            pass
+        if recreate:
+            self._recreate_player()
+        else:
+            try:
+                self._player.stop()
+            except Exception:  # noqa: BLE001
+                pass
 
         media = self._instance.media_new(url)
         for opt in opts:
@@ -94,8 +116,13 @@ class VlcEngine:
         media.set_meta(self._vlc.Meta.Title, title)
         self._media = media
         self._player.set_media(media)
+        if self._hwnd is not None:
+            self.set_hwnd(self._hwnd)
         if self._player.play() == -1:
             raise RuntimeError("VLC no pudo iniciar la reproducción")
+        # Segundo bind tras play: en Windows el vout a veces nace sin HWND.
+        if self._hwnd is not None:
+            self.set_hwnd(self._hwnd)
 
     def stop(self) -> None:
         try:
@@ -112,6 +139,24 @@ class VlcEngine:
             return bool(self._player.is_playing())
         except Exception:  # noqa: BLE001
             return False
+
+    def video_track_count(self) -> int:
+        try:
+            return int(self._player.video_get_track_count() or 0)
+        except Exception:  # noqa: BLE001
+            return 0
+
+    def ensure_video_track(self) -> None:
+        """Si hay audio pero track de vídeo desactivado, forzar el primero."""
+        try:
+            if self._player.video_get_track() >= 0:
+                return
+            count = self.video_track_count()
+            # track 0 suele ser "disable"; 1..n son pistas reales
+            if count > 1:
+                self._player.video_set_track(1)
+        except Exception:  # noqa: BLE001
+            pass
 
     def release(self) -> None:
         self.stop()

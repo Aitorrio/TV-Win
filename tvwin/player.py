@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from .channels import Channel
+from .hlsutil import pick_hls_variant
 from .mediaset import DaiSessionKeeper
 from .paths import vendor_ffmpeg
 from .video_window import MonitorInfo, VideoWindow, list_monitors
@@ -343,6 +344,29 @@ class StreamPlayer:
         except Exception:  # noqa: BLE001
             slate()
 
+    def _bind_video_soon(self) -> None:
+        """Rebind HWND + activar pista de vídeo tras el arranque (audio-only negro)."""
+
+        def fix() -> None:
+            if self._engine is None:
+                return
+            if self._window is not None:
+                try:
+                    if self._window.winfo_exists():
+                        self._engine.set_hwnd(self._window.hwnd())
+                except Exception:  # noqa: BLE001
+                    pass
+            self._engine.ensure_video_track()
+
+        if self._master is not None:
+            try:
+                self._master.after(350, fix)
+                self._master.after(1200, fix)
+                return
+            except Exception:  # noqa: BLE001
+                pass
+        threading.Timer(0.35, fix).start()
+
     def _play_url(
         self,
         channel: Channel,
@@ -350,28 +374,41 @@ class StreamPlayer:
         *,
         referer: str | None,
         extra_options: list[str] | None = None,
+        pick_quality: bool = True,
     ) -> None:
         assert self._engine is not None
         self._layout_window(channel.name)
-        # Reafirmar HWND tras stop/cambio (evita negro en Mediaset).
         if self._window is not None:
             try:
                 self._engine.set_hwnd(self._window.hwnd())
             except Exception:  # noqa: BLE001
                 pass
+
+        play_url = media_url
+        if pick_quality and ".m3u8" in media_url.lower():
+            play_url = pick_hls_variant(
+                media_url,
+                prefer_height=720,
+                min_height=480,
+                user_agent=_DEFAULT_UA,
+                referer=referer,
+            )
+
         self._engine.play_url(
-            media_url,
+            play_url,
             title=f"TV-Win · {channel.name}",
             user_agent=_DEFAULT_UA,
             referer=referer,
             extra_options=extra_options,
+            recreate=True,
         )
+        self._bind_video_soon()
         self._last_channel = channel
-        self._last_media_url = media_url
+        self._last_media_url = play_url
         self._piped = False
 
     def _play_direct(self, channel: Channel, media_url: str) -> None:
-        self._play_url(channel, media_url, referer=channel.referer)
+        self._play_url(channel, media_url, referer=channel.referer, pick_quality=True)
 
     def _feed_relay(self, fd: Any, first: bytes, relay: _TsRelay) -> None:
         empty = 0
@@ -646,14 +683,15 @@ class StreamPlayer:
             streamtype=channel.streamtype,
             international=channel.international,
         )
-        # HLS SSAI: más caché; no forzar demux (rompe el live Mediaset).
+        # HLS SSAI: caché moderada (alta provoca saltos/eco) + variante ~720p.
         self._play_url(
             patched,
             stream.manifest,
             referer=patched.referer,
+            pick_quality=True,
             extra_options=[
-                ":network-caching=5000",
-                ":live-caching=5000",
+                ":network-caching=2000",
+                ":live-caching=2000",
             ],
         )
         self._dai_keeper.start(stream)
