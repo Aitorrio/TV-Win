@@ -165,12 +165,96 @@ class TVWinApp(tk.Tk):
             foreground="#f0c14b",
             font=("Segoe UI Semibold", 9),
         )
-        style.configure("TButton", padding=(12, 8))
-        style.configure("Accent.TButton", padding=(14, 8))
+        style.configure("TButton", padding=(12, 8), background=border, foreground=fg)
+        style.configure(
+            "Accent.TButton",
+            padding=(14, 8),
+            background=accent,
+            foreground="#ffffff",
+        )
+        style.map(
+            "TButton",
+            background=[("active", accent), ("pressed", accent)],
+            foreground=[("active", "#ffffff"), ("pressed", "#ffffff")],
+        )
+        style.map(
+            "Accent.TButton",
+            background=[("active", "#3d7cff"), ("pressed", "#2557c5")],
+            foreground=[("disabled", muted)],
+        )
         style.configure("TCheckbutton", background=bg, foreground=fg)
-        style.configure("TCombobox", fieldbackground=panel, foreground=fg)
-        style.configure("TEntry", fieldbackground=panel, foreground=fg)
-        style.map("TButton", background=[("active", accent)])
+        style.map(
+            "TCheckbutton",
+            background=[("active", bg)],
+            foreground=[("active", fg), ("disabled", muted)],
+        )
+
+        # Combobox: en clam el campo queda blanco si no se mapean TODOS los estados
+        # (readonly / !disabled / focus). Sin esto el texto claro es ilegible.
+        style.configure(
+            "TCombobox",
+            fieldbackground=panel,
+            background=panel,
+            foreground=fg,
+            arrowcolor=fg,
+            bordercolor=border,
+            lightcolor=border,
+            darkcolor=border,
+            insertcolor=fg,
+            padding=4,
+        )
+        style.map(
+            "TCombobox",
+            fieldbackground=[
+                ("readonly", panel),
+                ("!disabled", panel),
+                ("disabled", border),
+                ("focus", panel),
+            ],
+            background=[
+                ("readonly", panel),
+                ("!disabled", panel),
+                ("disabled", border),
+                ("active", border),
+            ],
+            foreground=[
+                ("readonly", fg),
+                ("!disabled", fg),
+                ("disabled", muted),
+                ("focus", fg),
+            ],
+            arrowcolor=[
+                ("readonly", fg),
+                ("!disabled", fg),
+                ("disabled", muted),
+                ("active", accent),
+            ],
+            selectbackground=[("readonly", accent), ("!disabled", accent)],
+            selectforeground=[("readonly", "#ffffff"), ("!disabled", "#ffffff")],
+        )
+        style.configure(
+            "TEntry",
+            fieldbackground=panel,
+            foreground=fg,
+            insertcolor=fg,
+            bordercolor=border,
+            lightcolor=border,
+            darkcolor=border,
+            padding=4,
+        )
+        style.map(
+            "TEntry",
+            fieldbackground=[("!disabled", panel), ("disabled", border), ("focus", panel)],
+            foreground=[("!disabled", fg), ("disabled", muted)],
+        )
+
+        # Lista desplegable del Combobox (widget Tk aparte, no ttk).
+        self.option_add("*TCombobox*Listbox.background", panel)
+        self.option_add("*TCombobox*Listbox.foreground", fg)
+        self.option_add("*TCombobox*Listbox.selectBackground", accent)
+        self.option_add("*TCombobox*Listbox.selectForeground", "#ffffff")
+        self.option_add("*TCombobox*Listbox.font", "{Segoe UI} 9")
+
         style.configure(
             "Channels.Treeview",
             background=panel,
@@ -191,6 +275,11 @@ class TVWinApp(tk.Tk):
             "Channels.Treeview",
             background=[("selected", accent)],
             foreground=[("selected", "#ffffff")],
+        )
+        style.map(
+            "Channels.Treeview.Heading",
+            background=[("active", accent)],
+            foreground=[("active", "#ffffff")],
         )
 
     def _build_ui(self) -> None:
