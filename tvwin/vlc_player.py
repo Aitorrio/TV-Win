@@ -19,15 +19,15 @@ class VlcEngine:
         import vlc  # noqa: WPS433 — import tras PATH
 
         self._vlc = vlc
-        # quiet + sin UI nativa; el vídeo va a nuestro HWND
         self._instance = vlc.Instance(
             "--intf",
             "dummy",
             "--no-video-title-show",
-            "--network-caching=2500",
-            "--live-caching=2500",
-            "--file-caching=1000",
-            "--http-reconnect",
+            "--network-caching=4000",
+            "--live-caching=4000",
+            "--file-caching=1500",
+            "--clock-jitter=0",
+            "--clock-synchro=0",
             "--avcodec-hw=any",
             "--quiet",
         )
@@ -71,15 +71,22 @@ class VlcEngine:
         opts: list[str] = [
             f":http-user-agent={user_agent}",
             ":no-video-title-show",
-            ":http-reconnect",
-            ":network-caching=2500",
-            ":live-caching=2500",
+            ":network-caching=4000",
+            ":live-caching=4000",
+            ":clock-jitter=0",
+            ":clock-synchro=0",
         ]
         if referer:
             opts.append(f":http-referrer={referer}")
             opts.append(f":http-extra-headers=Referer: {referer}\r\n")
         if extra_options:
             opts.extend(extra_options)
+
+        # Parar medio anterior sin destruir el HWND embebido
+        try:
+            self._player.stop()
+        except Exception:  # noqa: BLE001
+            pass
 
         media = self._instance.media_new(url)
         for opt in opts:

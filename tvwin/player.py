@@ -15,9 +15,14 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from .channels import Channel
+from .mediaset import DaiSessionKeeper
 from .paths import vendor_ffmpeg
 from .video_window import MonitorInfo, VideoWindow, list_monitors
 from .vlc_player import VlcEngine
+
+# Cache corta de manifiestos Atresplayer (evita re-resolver al zapear).
+_ATRES_CACHE: dict[str, tuple[float, str]] = {}
+_ATRES_CACHE_TTL = 90.0
 
 _CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 _DEFAULT_UA = (
@@ -176,6 +181,9 @@ class StreamPlayer:
         self._watch_thread: threading.Thread | None = None
         self._reconnect_lock = threading.Lock()
         self._want_live = False
+        self._watch_mode: str | None = None  # "atres" | "mediaset" | None
+        self._dai_keeper = DaiSessionKeeper()
+        self._switching = False
 
         try:
             self._engine = VlcEngine()
@@ -265,19 +273,23 @@ class StreamPlayer:
         if self._on_window_close is not None:
             self._on_window_close()
 
-    def _layout_window_sync(self, channel_name: str) -> VideoWindow:
+    def _layout_window_sync(self, channel_name: str, *, force_place: bool = False) -> VideoWindow:
         win = self._ensure_window()
         win.set_title_channel(channel_name)
         win.hide_slate()
         monitors = list_monitors()
-        if self.options.projection and monitors:
-            idx = max(0, min(self.options.monitor_index, len(monitors) - 1))
-            mon: MonitorInfo = monitors[idx]
-            win.place_on_monitor(mon, fullscreen=True)
-        else:
-            win.place_windowed(self.options.geometry)
-            if self.options.fullscreen:
-                win.set_fullscreen(True)
+        # Al zappear, no recolocar la ventana (evita parpadeo / pérdida de FS).
+        if force_place or not win.winfo_viewable():
+            if self.options.projection and monitors:
+                idx = max(0, min(self.options.monitor_index, len(monitors) - 1))
+                mon: MonitorInfo = monitors[idx]
+                win.place_on_monitor(mon, fullscreen=True)
+            else:
+                win.place_windowed(self.options.geometry)
+                if self.options.fullscreen:
+                    win.set_fullscreen(True)
+        elif self.options.fullscreen and not self.options.projection:
+            win.set_fullscreen(True)
         win.deiconify()
         win.lift()
         win.update_idletasks()
@@ -285,12 +297,20 @@ class StreamPlayer:
         self._engine.set_hwnd(win.hwnd())
         return win
 
-    def _layout_window(self, channel_name: str) -> VideoWindow:
-        return self._on_ui(lambda: self._layout_window_sync(channel_name))
+    def _layout_window(self, channel_name: str, *, force_place: bool = False) -> VideoWindow:
+        return self._on_ui(
+            lambda: self._layout_window_sync(channel_name, force_place=force_place)
+        )
 
-    def stop(self) -> None:
+    def prepare_ui(self, channel_name: str) -> None:
+        """Muestra la ventana de vídeo al instante (antes de resolver el stream)."""
+        self._layout_window(channel_name, force_place=self._window is None)
+
+    def stop(self, *, show_slate: bool = True) -> None:
         self._want_live = False
+        self._watch_mode = None
         self._watch_stop.set()
+        self._dai_keeper.stop()
         self._relay_stop.set()
         fd = self._stream_fd
         self._stream_fd = None
@@ -307,6 +327,9 @@ class StreamPlayer:
         self._piped = False
         self._relay_thread = None
 
+        if not show_slate:
+            return
+
         def slate() -> None:
             if self._window is not None:
                 try:
@@ -320,14 +343,28 @@ class StreamPlayer:
         except Exception:  # noqa: BLE001
             slate()
 
-    def _play_url(self, channel: Channel, media_url: str, *, referer: str | None) -> None:
+    def _play_url(
+        self,
+        channel: Channel,
+        media_url: str,
+        *,
+        referer: str | None,
+        extra_options: list[str] | None = None,
+    ) -> None:
         assert self._engine is not None
         self._layout_window(channel.name)
+        # Reafirmar HWND tras stop/cambio (evita negro en Mediaset).
+        if self._window is not None:
+            try:
+                self._engine.set_hwnd(self._window.hwnd())
+            except Exception:  # noqa: BLE001
+                pass
         self._engine.play_url(
             media_url,
             title=f"TV-Win · {channel.name}",
             user_agent=_DEFAULT_UA,
             referer=referer,
+            extra_options=extra_options,
         )
         self._last_channel = channel
         self._last_media_url = media_url
@@ -411,40 +448,53 @@ class StreamPlayer:
             return url
         return None
 
+    def _cached_atres_url(self, channel: Channel) -> str | None:
+        hit = _ATRES_CACHE.get(channel.id)
+        if not hit:
+            return None
+        ts, url = hit
+        if time.time() - ts > _ATRES_CACHE_TTL:
+            _ATRES_CACHE.pop(channel.id, None)
+            return None
+        return url
+
+    def _store_atres_url(self, channel: Channel, url: str) -> None:
+        _ATRES_CACHE[channel.id] = (time.time(), url)
+
     def _play_streamlink_direct(self, channel: Channel) -> bool:
         """DASH/HLS directo en libVLC (mejor para live que el pipe TS)."""
-        session = self._streamlink_session(channel, with_ffmpeg=False)
-        streams = session.streams(channel.url)
-        if not streams:
-            return False
-        stream = self._pick_stream(streams)
-        manifest = self._manifest_url(stream)
-        if not manifest:
-            return False
-
         referer = channel.referer or "https://www.atresplayer.com/"
+        manifest = self._cached_atres_url(channel)
+        if not manifest:
+            session = self._streamlink_session(channel, with_ffmpeg=False)
+            streams = session.streams(channel.url)
+            if not streams:
+                return False
+            stream = self._pick_stream(streams)
+            manifest = self._manifest_url(stream)
+            if not manifest:
+                return False
+            self._store_atres_url(channel, manifest)
+
         assert self._engine is not None
-        self._layout_window(channel.name)
-        self._engine.play_url(
+        self._play_url(
+            channel,
             manifest,
-            title=f"TV-Win · {channel.name}",
-            user_agent=_DEFAULT_UA,
             referer=referer,
             extra_options=[":demux=any"],
         )
-        # Esperar a que arranque (evita quedarnos en Error/Ended inmediato)
-        for _ in range(24):
+        # Arranque rápido: basta con Opening/Buffering/Playing (~1s máx.)
+        for _ in range(6):
             state = self._engine.get_state()
             State = self._engine.State
-            if state in (State.Playing, State.Buffering):
-                self._last_channel = channel
-                self._last_media_url = manifest
-                self._piped = False
+            if state in (State.Playing, State.Buffering, State.Opening):
                 return True
             if state in (State.Error, State.Ended):
-                break
-            time.sleep(0.25)
-        return False
+                _ATRES_CACHE.pop(channel.id, None)
+                return False
+            time.sleep(0.2)
+        # Si aún no falló, dejar que el watchdog gestione
+        return True
 
     def _play_streamlink_piped(self, channel: Channel) -> None:
         session = self._streamlink_session(channel, with_ffmpeg=True)
@@ -494,16 +544,24 @@ class StreamPlayer:
         self._last_media_url = None
         self._piped = True
 
-    def _start_watchdog(self, channel: Channel) -> None:
-        """Reconecta live si VLC termina o el pipe TS se corta (tokens Atres caducan)."""
+    def _start_watchdog(self, channel: Channel, *, mode: str) -> None:
+        """Reconecta live con umbrales distintos por proveedor.
+
+        - atres: tokens caducan → reconectar ante Ended/Error.
+        - mediaset: NO reconectar en cortes SSAI (provoca slate Google); solo Error duro.
+        """
         self._watch_stop.set()
         stop = threading.Event()
         self._watch_stop = stop
         self._want_live = True
+        self._watch_mode = mode
+        # Mediaset: ~20s de Error; Atres: ~6s Ended/Error
+        need = 10 if mode == "mediaset" else 3
+        interval = 2.0
 
         def watch() -> None:
             bad = 0
-            while not stop.wait(2.0):
+            while not stop.wait(interval):
                 if not self._want_live or self._last_channel is not channel:
                     return
                 if self._engine is None:
@@ -519,15 +577,23 @@ class StreamPlayer:
                         relay is not None and relay.closed
                     )
 
-                healthy = state in (State.Playing, State.Buffering, State.Opening)
-                if feed_dead or state in (State.Ended, State.Error, State.Stopped):
-                    bad += 1
-                elif not healthy and not self._engine.is_playing():
+                if mode == "mediaset":
+                    # Buffering/Stopped son normales en DAI; Ended largo = stream muerto.
+                    # No reconectar en pausas publicitarias (Playing con slate).
+                    trouble = state in (State.Error, State.Ended) or feed_dead
+                else:
+                    trouble = feed_dead or state in (
+                        State.Ended,
+                        State.Error,
+                        State.Stopped,
+                    )
+
+                if trouble:
                     bad += 1
                 else:
                     bad = 0
 
-                if bad < 3:
+                if bad < need:
                     continue
                 if not self._reconnect_lock.acquire(blocking=False):
                     return
@@ -536,7 +602,8 @@ class StreamPlayer:
                         return
                     if self._last_channel is not channel:
                         return
-                    # Reabrir sin pasar por play() para no pelear el mismo lock.
+                    if mode == "atres":
+                        _ATRES_CACHE.pop(channel.id, None)
                     self._open_channel(channel)
                 except Exception:  # noqa: BLE001
                     bad = 0
@@ -552,18 +619,17 @@ class StreamPlayer:
         self._watch_thread.start()
 
     def _play_via_streamlink(self, channel: Channel) -> None:
-        # Preferir manifiesto DASH/HLS en libVLC; el pipe TS solo como respaldo.
         if self._play_streamlink_direct(channel):
-            self._start_watchdog(channel)
+            self._start_watchdog(channel, mode="atres")
             return
         self._play_streamlink_piped(channel)
-        self._start_watchdog(channel)
+        self._start_watchdog(channel, mode="atres")
 
     def _play_mediaset(self, channel: Channel) -> None:
-        from .mediaset import MediasetError, resolve_hls
+        from .mediaset import MediasetError, resolve_stream
 
         try:
-            media_url = resolve_hls(channel.url, name=channel.name)
+            stream = resolve_stream(channel.url, name=channel.name)
         except MediasetError as exc:
             raise PlayerError(str(exc)) from exc
 
@@ -580,14 +646,26 @@ class StreamPlayer:
             streamtype=channel.streamtype,
             international=channel.international,
         )
-        self._play_direct(patched, media_url)
-        self._start_watchdog(channel)
+        # HLS SSAI: más caché; no forzar demux (rompe el live Mediaset).
+        self._play_url(
+            patched,
+            stream.manifest,
+            referer=patched.referer,
+            extra_options=[
+                ":network-caching=5000",
+                ":live-caching=5000",
+            ],
+        )
+        self._dai_keeper.start(stream)
+        # Watchdog tolerante: no recrear sesión en cortes SSAI (slate Google).
+        self._start_watchdog(channel, mode="mediaset")
 
     def _open_channel(self, channel: Channel) -> None:
         """Arranca un canal (asume que el llamador gestiona el lock de reconexión)."""
         self._want_live = False
         self._watch_stop.set()
-        self.stop()
+        # Al cambiar de canal no mostrar slate (evita negro / parpadeo).
+        self.stop(show_slate=False)
         if channel.is_mediaset:
             self._play_mediaset(channel)
             return

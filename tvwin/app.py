@@ -82,6 +82,7 @@ class TVWinApp(tk.Tk):
         self._quitting = False
         self._update_info: UpdateInfo | None = None
         self._updating = False
+        self._play_gen = 0
 
         self._set_window_icon()
         self._build_style()
@@ -687,16 +688,17 @@ class TVWinApp(tk.Tk):
     def _toggle_fullscreen(self) -> None:
         if self._player is None:
             return
+        # Preferencia por defecto si aún no hay ventana de vídeo.
         if not self._player.is_running() and self._current is None:
             self._prefs["start_fullscreen"] = not bool(self._prefs.get("start_fullscreen"))
-            if self._player is not None:
-                self._player.options.fullscreen = bool(self._prefs["start_fullscreen"])
+            self._player.options.fullscreen = bool(self._prefs["start_fullscreen"])
             self._persist_prefs()
             state = "sí" if self._prefs["start_fullscreen"] else "no"
             self.status_var.set(f"Pantalla completa al reproducir: {state}")
             return
         enabled = self._player.toggle_fullscreen()
         self._prefs["start_fullscreen"] = enabled
+        self._player.options.fullscreen = enabled
         self._persist_prefs()
         self.status_var.set("Pantalla completa" if enabled else "Ventana")
 
@@ -722,8 +724,6 @@ class TVWinApp(tk.Tk):
                 return
 
     def _play_selected(self) -> None:
-        if self._busy:
-            return
         channel = self._selected_channel()
         if channel is None:
             messagebox.showinfo("TV-Win", "Selecciona un canal de la lista.")
@@ -731,28 +731,43 @@ class TVWinApp(tk.Tk):
         if self._player is None:
             return
 
+        self._play_gen += 1
+        gen = self._play_gen
         self._busy = True
         if channel.via_streamlink:
             self.status_var.set(f"Resolviendo {channel.name}…")
-        elif channel.needs_webview:
+        elif channel.is_mediaset:
             self.status_var.set(f"Conectando {channel.name}…")
         else:
             self.status_var.set(f"Abriendo {channel.name}…")
         self.update_idletasks()
 
+        # Abrir ventana de vídeo enseguida (mientras se resuelve el stream).
+        try:
+            self._player.options = self._player_options()
+            self._player.prepare_ui(channel.name)
+        except Exception:  # noqa: BLE001
+            pass
+
         def worker() -> None:
             error: Exception | None = None
             try:
+                if gen != self._play_gen:
+                    return
                 assert self._player is not None
                 self._player.options = self._player_options()
                 self._player.play(channel)
             except Exception as exc:  # noqa: BLE001
                 error = exc
-            self.after(0, lambda: self._play_finished(channel, error))
+            self.after(0, lambda g=gen, c=channel, e=error: self._play_finished(g, c, e))
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _play_finished(self, channel: Channel, error: Exception | None) -> None:
+    def _play_finished(
+        self, gen: int, channel: Channel, error: Exception | None
+    ) -> None:
+        if gen != self._play_gen:
+            return
         self._busy = False
         if error is not None:
             messagebox.showerror("No se pudo reproducir", str(error))

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 import uuid
 import urllib.error
 import urllib.parse
 import urllib.request
+from dataclasses import dataclass
 from pathlib import Path
 
 NOWNEXT_URL = (
@@ -27,6 +29,14 @@ ORIGIN = "https://www.mediasetinfinity.es"
 
 class MediasetError(RuntimeError):
     pass
+
+
+@dataclass(frozen=True)
+class MediasetStream:
+    manifest: str
+    session_update_url: str | None = None
+    polling_frequency: float = 10.0
+    stream_id: str | None = None
 
 
 def _cache_path() -> Path:
@@ -91,7 +101,6 @@ def _stations(nownext: dict) -> list[dict]:
 
 def _dai_asset(station: dict) -> str | None:
     mapping = station.get("mediasetstation$daiAssetKeyMap") or {}
-    # stream10 / escritorio: preferir browser; mobile como respaldo (mismo asset hoy)
     raw = mapping.get("*|browser") or mapping.get("*|mobile")
     if not raw:
         return None
@@ -101,7 +110,6 @@ def _dai_asset(station: dict) -> str | None:
 
 
 def _anonymous_guid() -> str:
-    """Intenta login anónimo Mediaset; si falla, UUID local (SSAI lo acepta)."""
     try:
         data = _http_json(LOGIN_URL, data=b"{}", form=False)
     except MediasetError:
@@ -156,8 +164,8 @@ def find_station(page_url: str = "", name: str = "") -> dict | None:
     return None
 
 
-def resolve_hls(page_url: str, *, name: str = "") -> str:
-    """Manifiesto HLS SSAI con perfil desktop (mismo datamediaSelectorAlt que la APK)."""
+def resolve_stream(page_url: str, *, name: str = "") -> MediasetStream:
+    """SSAI stream10 desktop + metadatos de sesión DAI."""
     station = find_station(page_url, name)
     if station is None:
         raise MediasetError(
@@ -171,8 +179,6 @@ def resolve_hls(page_url: str, *, name: str = "") -> str:
 
     guid = _anonymous_guid()
     page = page_url or (station.get("mediasetstation$videoPageUrl") or ORIGIN + "/")
-    # Exacto al catálogo stream10 de TDT Spain canalesv2:
-    # device=desktop&os=desktop&userType=infinity&raw_ppid&puid&tad=0
     cust = (
         f"device=desktop&os=desktop&userType=infinity"
         f"&raw_ppid={guid}&puid={guid}&tad=0"
@@ -192,4 +198,66 @@ def resolve_hls(page_url: str, *, name: str = "") -> str:
     manifest = data.get("stream_manifest")
     if not manifest:
         raise MediasetError("Mediaset no devolvió stream_manifest.")
-    return manifest
+
+    poll = data.get("polling_frequency")
+    try:
+        freq = float(poll) if poll is not None else 10.0
+    except (TypeError, ValueError):
+        freq = 10.0
+
+    return MediasetStream(
+        manifest=str(manifest),
+        session_update_url=(data.get("session_update_url") or None),
+        polling_frequency=max(5.0, freq),
+        stream_id=(str(data["stream_id"]) if data.get("stream_id") else None),
+    )
+
+
+def resolve_hls(page_url: str, *, name: str = "") -> str:
+    """Compat: solo el manifiesto HLS."""
+    return resolve_stream(page_url, name=name).manifest
+
+
+class DaiSessionKeeper:
+    """Mantiene viva la sesión DAI sin reiniciar el manifiesto (evita slate Google)."""
+
+    def __init__(self) -> None:
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def start(self, stream: MediasetStream) -> None:
+        self.stop()
+        url = stream.session_update_url
+        if not url:
+            return
+        interval = stream.polling_frequency
+        stop = threading.Event()
+        self._stop = stop
+
+        def loop() -> None:
+            from .sslutil import urlopen
+
+            while not stop.wait(interval):
+                try:
+                    req = urllib.request.Request(
+                        url,
+                        headers={
+                            "User-Agent": USER_AGENT,
+                            "Origin": ORIGIN,
+                            "Referer": ORIGIN + "/",
+                            "Accept": "*/*",
+                        },
+                        method="GET",
+                    )
+                    with urlopen(req, timeout=15, allow_insecure_fallback=True) as resp:
+                        resp.read(256)
+                except Exception:  # noqa: BLE001
+                    # Si el endpoint no admite GET, no forzar reconexión del vídeo.
+                    pass
+
+        self._thread = threading.Thread(target=loop, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._thread = None
