@@ -19,17 +19,18 @@ class VlcEngine:
         import vlc  # noqa: WPS433 — import tras PATH
 
         self._vlc = vlc
-        # Caché viva moderada: mucha caché en live provoca saltos / “eco” al recuperar.
+        # bandwidth (no highest): evita cortes cuando baja la red.
+        # clock-synchro=0: menos “ebabajador” / micro-retrocesos en live.
         self._instance = vlc.Instance(
             "--intf",
             "dummy",
             "--no-video-title-show",
-            "--network-caching=1800",
-            "--live-caching=1800",
+            "--network-caching=2500",
+            "--live-caching=2500",
             "--file-caching=1000",
             "--clock-jitter=0",
             "--clock-synchro=0",
-            "--adaptive-logic=highest",
+            "--adaptive-logic=bandwidth",
             "--avcodec-hw=any",
             "--quiet",
         )
@@ -91,8 +92,8 @@ class VlcEngine:
         opts: list[str] = [
             f":http-user-agent={user_agent}",
             ":no-video-title-show",
-            ":network-caching=1800",
-            ":live-caching=1800",
+            ":network-caching=2500",
+            ":live-caching=2500",
             ":clock-jitter=0",
             ":clock-synchro=0",
         ]
@@ -120,7 +121,6 @@ class VlcEngine:
             self.set_hwnd(self._hwnd)
         if self._player.play() == -1:
             raise RuntimeError("VLC no pudo iniciar la reproducción")
-        # Segundo bind tras play: en Windows el vout a veces nace sin HWND.
         if self._hwnd is not None:
             self.set_hwnd(self._hwnd)
 
@@ -152,7 +152,6 @@ class VlcEngine:
             if self._player.video_get_track() >= 0:
                 return
             count = self.video_track_count()
-            # track 0 suele ser "disable"; 1..n son pistas reales
             if count > 1:
                 self._player.video_set_track(1)
         except Exception:  # noqa: BLE001

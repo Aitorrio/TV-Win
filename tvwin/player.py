@@ -683,7 +683,8 @@ class StreamPlayer:
             streamtype=channel.streamtype,
             international=channel.international,
         )
-        # Master SSAI + perfil móvil (mediaset.py). No elegir variante HLS.
+        # Master SSAI + perfil móvil. ABR por ancho de banda (no highest).
+        # Sin forzar clock-synchro=1 (provoca sílabas repetidas).
         self._play_url(
             patched,
             stream.manifest,
@@ -693,10 +694,10 @@ class StreamPlayer:
                 f":http-user-agent=Mozilla/5.0 (Linux; Android 13; Pixel 6) "
                 f"AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 "
                 f"Mobile Safari/537.36",
-                ":network-caching=2800",
-                ":live-caching=2800",
-                ":clock-synchro=1",
-                ":clock-jitter=500",
+                ":network-caching=3500",
+                ":live-caching=3500",
+                ":clock-synchro=0",
+                ":clock-jitter=0",
                 ":avcodec-hw=none",
             ],
         )
